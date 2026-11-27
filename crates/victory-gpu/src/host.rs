@@ -902,6 +902,11 @@ pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
 
+/// The host if it has been made (never makes it).
+pub(crate) fn host_made() -> Option<&'static Host> {
+    HOST.get().and_then(|h| h.as_ref())
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
@@ -981,6 +986,9 @@ fn create() -> windows::core::Result<Host> {
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
+        // Before anything else has a static sampler (`pipeline::samplers`): the
+        // first thing made with the device, in the run as in the tools.
+        crate::pipeline::samplers::prime(&device);
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.
@@ -4303,8 +4311,20 @@ impl Host {
         list
     }
 
-    /// An allocator and a closed list for a prelude.
+    /// An allocator and a closed list for a prelude; retries once after freeing
+    /// empty pool blocks if the system refuses the allocation (edupode b4ab36e).
     fn make_prelude(&self) -> Option<Prelude> {
+        if let Some(p) = self.make_prelude_once() {
+            return Some(p);
+        }
+        if crate::pool::release_spares() {
+            tracing::warn!("prelude list refused: empty pool blocks let go, asking again");
+            return self.make_prelude_once();
+        }
+        None
+    }
+
+    fn make_prelude_once(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
@@ -9728,6 +9748,17 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if let Some(made) = self.upload_buffer_once(size) {
+            return Some(made);
+        }
+        if crate::pool::release_spares() {
+            tracing::warn!(size, "upload buffer refused: empty pool blocks let go, asking again");
+            return self.upload_buffer_once(size);
+        }
+        None
+    }
+
+    fn upload_buffer_once(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
