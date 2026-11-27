@@ -903,26 +903,30 @@ pub(crate) fn constant_slots(
     gpu_base: u64,
     slots: impl IntoIterator<Item = (usize, u32, u64, u32)>,
 ) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut cached: Option<(usize, Option<&host::HostHeap>)> = None;
-    for (heap, index, at, size) in slots {
-        let host = match cached {
-            Some((h, host)) if h == heap => host,
-            _ => {
-                let resolved = if heaps.iter().any(|&(_, _, h)| h == heap) {
-                    // SAFETY: registered heaps stay live while `SHADER_HEAPS` read lock is held.
-                    unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
-                } else {
-                    None
-                };
-                cached = Some((heap, resolved));
-                resolved
+    let mut retired = Vec::new();
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut cached: Option<(usize, Option<&host::HostHeap>)> = None;
+        for (heap, index, at, size) in slots {
+            let host = match cached {
+                Some((h, host)) if h == heap => host,
+                _ => {
+                    let resolved = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                        // SAFETY: registered heaps stay live while `SHADER_HEAPS` read lock is held.
+                        unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
+                    } else {
+                        None
+                    };
+                    cached = Some((heap, resolved));
+                    resolved
+                }
+            };
+            if let Some(host) = host {
+                host.constant_at_batched(index, buffer, gpu_base, at, size, &mut retired);
             }
-        };
-        if let Some(host) = host {
-            host.constant_at(index, buffer, gpu_base + at, size);
         }
     }
+    crate::host::retire_resources(retired);
 }
 
 #[cfg(windows)]

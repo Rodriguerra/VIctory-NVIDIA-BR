@@ -262,17 +262,37 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
         _ => Ok(()),
     };
-    let mut taken = vec![false; does.len()];
-    let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    let mut has_copy = false;
+    let mut has_placed = false;
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
-            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
+            Does::Copy { asked, .. } => {
+                has_copy = true;
+                if asked {
+                    more.push(i);
+                }
+            }
+            Does::Fill { asked: true, .. } => more.push(i),
+            Does::Placed { .. } => has_placed = true,
             _ => {}
         }
     }
+    if !has_copy && !has_placed {
+        // Common path (all fills, no copies or placed copies): fills only read
+        // so no other step can depend on them, and every fill is level 0.
+        if more.len() > MOST {
+            return Err("too many steps depend on it");
+        }
+        for &i in &more {
+            takes(&does[i])?;
+        }
+        return Ok(more.into_iter().map(|i| (i, 0)).collect());
+    }
+    let mut taken = vec![false; does.len()];
+    let (mut read, mut written) = (Vec::new(), Vec::new());
     while !more.is_empty() {
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
@@ -294,6 +314,11 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         }
         if taken.iter().filter(|t| **t).count() > MOST {
             return Err("too many steps depend on it");
+        }
+        if !has_copy {
+            // Without any `Does::Copy` in `does`, `written` is empty and no
+            // remaining step has a non-empty write range, so closure is done.
+            break;
         }
         for (i, d) in does.iter().enumerate() {
             // A fill that cannot be taken is looked at below.

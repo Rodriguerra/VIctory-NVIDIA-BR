@@ -24,6 +24,21 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// Result of [`Shadow::nothing_new_prepare`] for chunked `JOURNAL` checks.
+#[derive(Clone, Copy)]
+pub(crate) enum NothingNewState {
+    Clean,
+    Dirty,
+    Check {
+        from: usize,
+        to: usize,
+        first: usize,
+        ranged: u64,
+        pages: [u64; 8],
+        count: u8,
+    },
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -117,6 +132,8 @@ struct Card {
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
     before: Mutex<Option<ID3D12Resource>>,
+    /// Lock-free mirror of `before.is_some()` (monotone false -> true).
+    has_before: std::sync::atomic::AtomicBool,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -4046,6 +4063,58 @@ impl Shadow {
         same
     }
 
+    /// Prepared state for chunked [`Shadow::nothing_new`] checks under one
+    /// shared `JOURNAL` read guard without holding `self.copied` across it.
+    pub(crate) fn nothing_new_prepare(&self, address: usize, len: usize) -> NothingNewState {
+        if self.place.is_some() {
+            return NothingNewState::Clean;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return NothingNewState::Clean;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return NothingNewState::Dirty;
+        }
+        if self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        {
+            return NothingNewState::Dirty;
+        }
+        let base = start / PAGE;
+        let first = from / PAGE;
+        let last = to.div_ceil(PAGE);
+        let count = last - first;
+        if count > 8 {
+            return if self.nothing_new(address, len) {
+                NothingNewState::Clean
+            } else {
+                NothingNewState::Dirty
+            };
+        }
+        let mut pages = [0u64; 8];
+        let ranged = {
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(taken) = first.checked_sub(base).and_then(|off| copied.0.get(off..last - base)) else {
+                return NothingNewState::Dirty;
+            };
+            pages[..count].copy_from_slice(taken);
+            Self::ranged_in(&copied.1, from, to)
+        };
+        if ranged == 0 && pages[..count].iter().any(|&at| at == 0) {
+            return NothingNewState::Dirty;
+        }
+        NothingNewState::Check {
+            from,
+            to,
+            first,
+            ranged,
+            pages,
+            count: count as u8,
+        }
+    }
+
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known).
     #[inline]
@@ -4502,6 +4571,11 @@ impl Shadow {
         Some((&card.staging, before, card.size))
     }
 
+    /// Whether this card-memory copy already has its "before" hash buffer.
+    pub(crate) fn card_has_before(&self) -> bool {
+        self.card.as_ref().is_some_and(|c| c.has_before.load(Ordering::Acquire))
+    }
+
     /// Shader writes are declared for a copy in the card's memory: makes
     /// its "before" twin with `make` (bytes to buffer) if it has none.
     /// Whether one was made now: the caller fills it, whole, from the
@@ -4511,12 +4585,16 @@ impl Shadow {
         let Some(card) = &self.card else {
             return false;
         };
+        if card.has_before.load(Ordering::Acquire) {
+            return false;
+        }
         let mut before = card.before.lock().unwrap_or_else(|e| e.into_inner());
         if before.is_some() {
             return false;
         }
         *before = make(card.size);
         if before.is_some() {
+            card.has_before.store(true, Ordering::Release);
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
         }
         before.is_some()
@@ -4733,6 +4811,7 @@ impl Shadow {
             shadow.card = Some(Card {
                 staging: none(),
                 before: Mutex::default(),
+                has_before: std::sync::atomic::AtomicBool::new(false),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -4890,6 +4969,7 @@ mod land_tests {
         shadow.card = Some(Card {
             staging: buffer,
             before: Mutex::default(),
+            has_before: std::sync::atomic::AtomicBool::new(false),
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
@@ -5336,6 +5416,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 let card = Card {
                     staging: buffer,
                     before: Mutex::default(),
+                    has_before: std::sync::atomic::AtomicBool::new(false),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                 touched: Default::default(),
@@ -5565,6 +5646,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.card = Some(Card {
         staging,
         before: Mutex::default(),
+        has_before: std::sync::atomic::AtomicBool::new(false),
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
@@ -5655,6 +5737,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             let card = Card {
                 staging: buffer,
                 before: Mutex::default(),
+                has_before: std::sync::atomic::AtomicBool::new(false),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),

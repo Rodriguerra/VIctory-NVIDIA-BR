@@ -540,6 +540,27 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
+/// Batched [`retire_resource`]: acquires `RETIRED` once for a whole worker batch.
+pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    let count = objects.len() as u64;
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(count, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    retired.reserve(objects.len());
+    for object in objects {
+        retired.push_back((started, Retired::Resource(object)));
+    }
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -4623,7 +4644,7 @@ impl Host {
                     _ => spans.push((from, to)),
                 }
             }
-            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let twin = shadow.card_has_before();
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
@@ -4643,7 +4664,7 @@ impl Host {
             }
         }
         for (shadow, from, len) in looked {
-            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let twin = shadow.card_has_before();
             if let Some(span) = shadow.card_span(*from, from + len)
                 && twin
                 && u64::from(at + span.pieces) * 4 <= work.differs.2
@@ -8179,6 +8200,9 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
+    /// One-entry cache of the last hit in `ahead` for consecutive refreshes of
+    /// the same buffer (e.g. the 174 MB heap).
+    last_ahead: (usize, usize, usize),
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -8434,6 +8458,7 @@ impl Batch {
         self.placed.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.last_ahead = (0, 0, 0);
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
@@ -8489,8 +8514,15 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
-            return;
+        if self.last_ahead.0 == key && key != 0 {
+            if self.last_ahead.1 <= address && end <= self.last_ahead.2 {
+                return;
+            }
+        } else if let Some(&(from, to)) = self.ahead.get(&key) {
+            self.last_ahead = (key, from, to);
+            if from <= address && end <= to {
+                return;
+            }
         }
         match self.index.get(&key) {
             Some(&at) => {
@@ -8509,10 +8541,14 @@ impl Batch {
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            self.ahead.remove(&key);
+            if self.last_ahead.0 == key {
+                self.last_ahead = (0, 0, 0);
+            }
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some(at) = self.index.remove(&key) else {
             return;
         };
         let (shadow, from, to) = self.refreshes.swap_remove(at);
@@ -8553,6 +8589,7 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.last_ahead = (0, 0, 0);
         self.textures.clear();
     }
 
@@ -8617,22 +8654,82 @@ impl Batch {
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let due_len = due.len();
         crate::shadow::wide_each_chunked(spans.len() + due_len, due_len, 32, move |range| {
-            let mut skipped = 0u64;
-            for idx in range {
-                // The textures first: they are the longer pieces.
-                let Some(i) = idx.checked_sub(due_len) else {
-                    due[idx].refresh();
-                    continue;
-                };
-                let (shadow, from, to) = &spans[i];
-                if many && shadow.nothing_new(*from, *to - *from) {
-                    skipped += 1;
-                    continue;
+            // Texture items come before spans (range.start < due_len, single-item).
+            if range.start < due_len {
+                for idx in range {
+                    if let Some(i) = idx.checked_sub(due_len) {
+                        let (shadow, from, to) = &spans[i];
+                        if many && shadow.nothing_new(*from, *to - *from) {
+                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        Self::update(shadow, *from, *to);
+                    } else {
+                        due[idx].refresh();
+                    }
                 }
-                Self::update(shadow, *from, *to);
+                return;
+            }
+            if !many {
+                for idx in range {
+                    let (shadow, from, to) = &spans[idx - due_len];
+                    Self::update(shadow, *from, *to);
+                }
+                return;
+            }
+            // Chunked nothing_new: extract copied timestamps without holding
+            // JOURNAL, then evaluate all Check items under ONE JOURNAL read lock.
+            let base_i = range.start - due_len;
+            let count = range.end - range.start;
+            let mut states = [crate::shadow::NothingNewState::Dirty; 32];
+            let mut need_journal = false;
+            for k in 0..count {
+                let (shadow, from, to) = &spans[base_i + k];
+                let st = shadow.nothing_new_prepare(*from, *to - *from);
+                if matches!(st, crate::shadow::NothingNewState::Check { .. }) {
+                    need_journal = true;
+                }
+                states[k] = st;
+            }
+            let mut dirty_mask = 0u32;
+            let mut skipped = 0u64;
+            if need_journal {
+                let j = crate::watch::journal_read();
+                for k in 0..count {
+                    match states[k] {
+                        crate::shadow::NothingNewState::Clean => skipped += 1,
+                        crate::shadow::NothingNewState::Dirty => dirty_mask |= 1u32 << k,
+                        crate::shadow::NothingNewState::Check { from, to, first, ranged, pages, count: n } => {
+                            if crate::watch::nothing_new_in(&j, from, to, first, &pages[..n as usize], ranged) {
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    use crate::copystat::{C, add};
+                                    add(C::Checked, (to - from) as u64);
+                                    add(C::Unchanged, (to - from) as u64);
+                                }
+                                skipped += 1;
+                            } else {
+                                dirty_mask |= 1u32 << k;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for k in 0..count {
+                    match states[k] {
+                        crate::shadow::NothingNewState::Clean => skipped += 1,
+                        _ => dirty_mask |= 1u32 << k,
+                    }
+                }
             }
             if skipped > 0 {
                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            }
+            while dirty_mask != 0 {
+                let k = dirty_mask.trailing_zeros() as usize;
+                dirty_mask &= dirty_mask - 1;
+                let (shadow, from, to) = &spans[base_i + k];
+                Self::update(shadow, *from, *to);
             }
         });
         if ahead {
@@ -8787,17 +8884,64 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 let many = refreshes.len() > FEW;
                 crate::shadow::wide_each_chunked(refreshes.len(), 0, 32, move |range| {
-                    let mut skipped = 0u64;
-                    for i in range {
-                        let (shadow, from, to) = &refreshes[i];
-                        if many && shadow.nothing_new(*from, *to - *from) {
-                            skipped += 1;
-                            continue;
+                    if !many {
+                        for i in range {
+                            let (shadow, from, to) = &refreshes[i];
+                            Self::update(shadow, *from, *to);
                         }
-                        Self::update(shadow, *from, *to);
+                        return;
+                    }
+                    let base_i = range.start;
+                    let count = range.end - range.start;
+                    let mut states = [crate::shadow::NothingNewState::Dirty; 32];
+                    let mut need_journal = false;
+                    for k in 0..count {
+                        let (shadow, from, to) = &refreshes[base_i + k];
+                        let st = shadow.nothing_new_prepare(*from, *to - *from);
+                        if matches!(st, crate::shadow::NothingNewState::Check { .. }) {
+                            need_journal = true;
+                        }
+                        states[k] = st;
+                    }
+                    let mut dirty_mask = 0u32;
+                    let mut skipped = 0u64;
+                    if need_journal {
+                        let j = crate::watch::journal_read();
+                        for k in 0..count {
+                            match states[k] {
+                                crate::shadow::NothingNewState::Clean => skipped += 1,
+                                crate::shadow::NothingNewState::Dirty => dirty_mask |= 1u32 << k,
+                                crate::shadow::NothingNewState::Check { from, to, first, ranged, pages, count: n } => {
+                                    if crate::watch::nothing_new_in(&j, from, to, first, &pages[..n as usize], ranged) {
+                                        #[cfg(feature = "diagnostics")]
+                                        {
+                                            use crate::copystat::{C, add};
+                                            add(C::Checked, (to - from) as u64);
+                                            add(C::Unchanged, (to - from) as u64);
+                                        }
+                                        skipped += 1;
+                                    } else {
+                                        dirty_mask |= 1u32 << k;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for k in 0..count {
+                            match states[k] {
+                                crate::shadow::NothingNewState::Clean => skipped += 1,
+                                _ => dirty_mask |= 1u32 << k,
+                            }
+                        }
                     }
                     if skipped > 0 {
                         FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                    }
+                    while dirty_mask != 0 {
+                        let k = dirty_mask.trailing_zeros() as usize;
+                        dirty_mask &= dirty_mask - 1;
+                        let (shadow, from, to) = &refreshes[base_i + k];
+                        Self::update(shadow, *from, *to);
                     }
                 });
             } else {

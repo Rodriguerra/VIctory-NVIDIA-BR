@@ -822,7 +822,24 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+/// Opaque read-lock handle on the write-watch journal so a worker thread can
+/// check a chunk of spans under a single `JOURNAL.read()` acquisition.
+pub(crate) struct JournalGuard(std::sync::RwLockReadGuard<'static, Journal>);
+
+/// Acquires a shared read lock on the write-watch journal.
+pub(crate) fn journal_read() -> JournalGuard {
+    JournalGuard(journal())
+}
+
+/// [`nothing_new`] evaluated against an already-held [`JournalGuard`].
+pub(crate) fn nothing_new_in(
+    guard: &JournalGuard,
+    start: usize,
+    end: usize,
+    base: usize,
+    copied: &[u64],
+    ranged: u64,
+) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
@@ -836,11 +853,26 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    let j = journal();
+    let j = &guard.0;
     if !known && !ahead_contains(&j.ahead, first, last) {
         return false;
     }
+    if last == first + 1 {
+        return j.written.get(&first).is_none_or(|&write| write <= taken[0].max(ranged));
+    }
     j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+}
+
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return false;
+    };
+    if ranged == 0 && taken.iter().any(|&at| at == 0) {
+        return false;
+    }
+    let guard = journal_read();
+    nothing_new_in(&guard, start, end, base, copied, ranged)
 }
 
 impl Tracked {
