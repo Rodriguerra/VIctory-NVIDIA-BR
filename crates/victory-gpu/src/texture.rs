@@ -394,6 +394,14 @@ fn fill_unlocked() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FILL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a staging buffer cut from a pooled block is zeroed before use
+/// (`VICTORY_STAGING_ZERO=0` disables; on by default to eliminate rainbow
+/// textures from reused staging pool pieces, edupode cb64832).
+fn staging_zero() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_ZERO").is_none_or(|v| v != "0"))
+}
+
 /// Since the last frame-rate line, with [`no_wait`]: refreshes that read
 /// through the kernel because title memory was being remapped, and those
 /// left for the next refresh because a page was not there; staging buffers
@@ -1694,6 +1702,10 @@ impl Staging {
             if got != 0 {
                 last.hash = Some(digest(read));
                 self.detile(read);
+            } else {
+                // Nothing could be read: leave zeros instead of stale bytes from
+                // a reused pooled staging block ("rainbow" faces/clothes/walls).
+                self.clear();
             }
             got
         });
@@ -1757,9 +1769,24 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
+                // Leave zeros rather than another texture's pooled bytes.
+                linear.fill(0);
+                let end = footprint.Offset as usize + len;
+                if end < self.bytes as usize {
+                    // SAFETY: the rest of the mapped staging buffer.
+                    unsafe { std::ptr::write_bytes(self.data.add(end), 0, self.bytes as usize - end) };
+                }
                 return;
             }
         }
+    }
+
+    /// Zeros over the whole staging buffer (a pooled one holds another
+    /// texture's bytes until it is first filled).
+    fn clear(&self) {
+        // SAFETY: the mapped staging buffer, `bytes` long.
+        unsafe { std::ptr::write_bytes(self.data, 0, self.bytes as usize) };
+        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -2190,6 +2217,12 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             (None, buffer, 0, data)
         }
     };
+    // Zero pooled staging pieces before first use so an upload recorded ahead
+    // of the first fill cannot show another texture's bytes ("rainbow" faces/clothes).
+    if piece.is_some() && staging_zero() {
+        // SAFETY: the piece's mapped memory, `total` bytes from `data`.
+        unsafe { std::ptr::write_bytes(data, 0, total as usize) };
+    }
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
