@@ -5,8 +5,8 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -246,72 +246,112 @@ struct Aside {
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
 }
 // SAFETY: D3D12 objects are free-threaded, the event is waited on by one
-// thread at a time (the lock).
+// thread at a time (guarded by `AsideState::inflight`).
 unsafe impl Send for Aside {}
+
+struct AsideState {
+    aside: Option<Aside>,
+    inflight: bool,
+}
+
+static MAPPED_NEEDED: AtomicU64 = AtomicU64::new(0);
+static MAPPED_DONE: AtomicU64 = AtomicU64::new(0);
 
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
 /// memory was made, which the system starts only when all mappings asked
-/// for so far are done, and waited for. (`MakeResident` came back before
-/// that: run n11 was lost as n08 was with it alone.) Best done off a hot
-/// path: a tenth of a millisecond to some.
+/// for so far are done, and waited for. Concurrent callers coalesce onto
+/// one copy-queue fence instead of serializing every resource behind a
+/// separate GPU signal and wait.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
-    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+    static ASIDE: Mutex<AsideState> = Mutex::new(AsideState { aside: None, inflight: false });
+    static DONE_WAIT: Condvar = Condvar::new();
     if !wait_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: plain object creation; the objects the list names are kept.
-    unsafe {
-        if aside.is_none() {
-            let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
-                let mut made: Option<ID3D12Resource> = None;
-                device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
-                    D3D12_HEAP_FLAG_NONE,
-                    &D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: 256,
-                        Height: 1,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    let ticket = MAPPED_NEEDED.fetch_add(1, Ordering::AcqRel) + 1;
+    if MAPPED_DONE.load(Ordering::Acquire) < ticket {
+        let mut guard = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if MAPPED_DONE.load(Ordering::Acquire) >= ticket {
+                break;
+            }
+            if guard.inflight {
+                guard = DONE_WAIT.wait(guard).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let batch_gen = MAPPED_NEEDED.load(Ordering::Acquire);
+            // SAFETY: plain object creation; objects live in `Aside`.
+            let wait_info = unsafe {
+                if guard.aside.is_none() {
+                    let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
+                        let mut made: Option<ID3D12Resource> = None;
+                        device.CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                Width: 256,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                ..Default::default()
+                            },
+                            state,
+                            None,
+                            &mut made,
+                        )?;
+                        made.ok_or_else(windows::core::Error::empty)
+                    };
+                    let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+                    let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                    let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
                         ..Default::default()
-                    },
-                    state,
-                    None,
-                    &mut made,
-                )?;
-                made.ok_or_else(windows::core::Error::empty)
+                    })?;
+                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                    let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                    list.CopyBufferRegion(&to, 0, &from, 0, 16);
+                    list.Close()?;
+                    guard.aside = Some(Aside {
+                        queue,
+                        list: list.cast()?,
+                        fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                        event: CreateEventW(None, false, false, None)?,
+                        value: 0,
+                        _keep: (allocator, [from, to]),
+                    });
+                }
+                let Some(a) = guard.aside.as_mut() else {
+                    return Ok(());
+                };
+                a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+                a.value += 1;
+                a.queue.Signal(&a.fence, a.value)?;
+                if a.fence.GetCompletedValue() < a.value {
+                    a.fence.SetEventOnCompletion(a.value, a.event)?;
+                    Some(a.event.0 as usize)
+                } else {
+                    None
+                }
             };
-            let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-            let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                ..Default::default()
-            })?;
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.CopyBufferRegion(&to, 0, &from, 0, 16);
-            list.Close()?;
-            *aside = Some(Aside {
-                queue,
-                list: list.cast()?,
-                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                event: CreateEventW(None, false, false, None)?,
-                value: 0,
-                _keep: (allocator, [from, to]),
-            });
-        }
-        let Some(a) = aside.as_mut() else { return Ok(()) };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+            let Some(event_raw) = wait_info else {
+                MAPPED_DONE.fetch_max(batch_gen, Ordering::AcqRel);
+                DONE_WAIT.notify_all();
+                break;
+            };
+            guard.inflight = true;
+            drop(guard);
+            // SAFETY: `AsideState::inflight` ensures exclusive access to `a.event`.
+            unsafe { WaitForSingleObject(HANDLE(event_raw as *mut _), INFINITE) };
+            let mut guard = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+            MAPPED_DONE.fetch_max(batch_gen, Ordering::AcqRel);
+            guard.inflight = false;
+            DONE_WAIT.notify_all();
+            break;
         }
     }
     let us = started.elapsed().as_micros() as u64;
@@ -442,7 +482,8 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    let interval = if crate::residency::pressured() { 1000 } else { 2000 };
+    if now < last + interval
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -10109,6 +10150,7 @@ impl Host {
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
+            self.reserve_video_memory();
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -10211,6 +10253,7 @@ impl Host {
                 last[2] >> 20
             );
             self.log_video_memory("right after that change");
+            self.reserve_video_memory();
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
@@ -10218,7 +10261,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved.
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -10238,13 +10281,46 @@ impl Host {
         Some([all(&own), all(&shared)])
     }
 
+    /// Tells the system how much of the card's memory this process cannot go
+    /// without, so that when other programs ask for more, theirs is moved out
+    /// first and our budget does not shrink below it. `VICTORY_VRAM_RESERVE`:
+    /// megabytes, `max` (default) or `0` (none).
+    pub(crate) fn reserve_video_memory(&self) {
+        let Some(adapter) = self.adapter.as_ref() else { return };
+        let asked = std::env::var("VICTORY_VRAM_RESERVE").unwrap_or_default();
+        let asked = asked.trim();
+        let want = match asked {
+            "" | "max" => u64::MAX,
+            n => match n.parse::<u64>() {
+                Ok(mb) => mb << 20,
+                Err(_) => u64::MAX,
+            },
+        };
+        if want == 0 {
+            return;
+        }
+        let Some([own, _]) = self.video_memory_groups() else { return };
+        let bytes = want.min(own[2]);
+        // SAFETY: a plain call on our adapter; the amount is within what the system offers.
+        let r = unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) };
+        match r {
+            Ok(()) => tracing::info!(
+                "reserved {} MB of the card's memory for us (VICTORY_VRAM_RESERVE; {} MB could be reserved, budget {} MB)",
+                bytes >> 20,
+                own[2] >> 20,
+                own[0] >> 20
+            ),
+            Err(e) => tracing::warn!("the card's memory could not be reserved ({} MB): {e}", bytes >> 20),
+        }
+    }
+
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
     pub(crate) fn log_video_memory(&self, when: &str) {
         let Some([own, shared]) = self.video_memory_groups() else {
             return;
         };
         tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved",
             when,
             own[0] >> 20,
             own[1] >> 20,
