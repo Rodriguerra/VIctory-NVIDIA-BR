@@ -878,6 +878,7 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn constant_slot(
     heap: usize,
     index: u32,
@@ -891,6 +892,36 @@ pub(crate) fn constant_slot(
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.constant_at(index, buffer, gpu, size);
+    }
+}
+
+/// Batched [`constant_slot`]: acquires `SHADER_HEAPS` once for all `(heap, index, at, size)`
+/// entries and caches the resolved host heap across consecutive slots of the same heap.
+#[cfg(windows)]
+pub(crate) fn constant_slots(
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    gpu_base: u64,
+    slots: impl IntoIterator<Item = (usize, u32, u64, u32)>,
+) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cached: Option<(usize, Option<&host::HostHeap>)> = None;
+    for (heap, index, at, size) in slots {
+        let host = match cached {
+            Some((h, host)) if h == heap => host,
+            _ => {
+                let resolved = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                    // SAFETY: registered heaps stay live while `SHADER_HEAPS` read lock is held.
+                    unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
+                } else {
+                    None
+                };
+                cached = Some((heap, resolved));
+                resolved
+            }
+        };
+        if let Some(host) = host {
+            host.constant_at(index, buffer, gpu_base + at, size);
+        }
     }
 }
 
