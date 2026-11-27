@@ -34,6 +34,8 @@ param(
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30). 1000, the default: no cap, a frame
     # begins as soon as the last is done. 30: the title's own rate.
     [ValidateRange(1, 1000)][int]$Fps = 1000,
+    # Ignore saved F1 menu settings for this launch (used by dedicated Series X/S launchers).
+    [switch]$IgnoreMenu,
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
@@ -41,7 +43,7 @@ $repo = Split-Path $PSScriptRoot -Parent
 # switches go over the settings below. An empty value unsets a switch.
 $menuFile = Join-Path $repo 'victory-settings.txt'
 $menu = [ordered]@{}
-if (Test-Path -LiteralPath $menuFile) {
+if (-not $IgnoreMenu -and (Test-Path -LiteralPath $menuFile)) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
         if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
     }
@@ -58,18 +60,25 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
 }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
-    # Submission and copy machinery
-    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
-    VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
-    VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
+    # Submission and copy machinery (Super-Foxhound r8 tuned for Ryzen 5 5600X + RTX 3060 12 GB)
+    VICTORY_THIN = '1'; VICTORY_THIN_THREADS = '4'; VICTORY_JOIN_PARTS = '24'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
+    VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '0'
+    VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_CARD_BUFFERS_MB = '1536'; VICTORY_WINDOWS_BAR_MB = '1024'
+    VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
+    VICTORY_PIPELINE_WORKERS = '4'; VICTORY_WIDE_THREADS = '6'; VICTORY_UNDER_THREADS = '4'; VICTORY_VIEW_THREADS = '4'; VICTORY_LAND_THREADS = '4'
+    VICTORY_HELPER_PRIORITY = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_PORT_CONSTANTS = '0'
+    VICTORY_CARD_COMPARE_EVERY = '60'; VICTORY_FAULT_UNLOCKED = '1'; VICTORY_PLACED_READS = '0'
+    # Exact DXIL shader optimizer passes (EXT_FOLD + MEM_FWD + LICM + BARRIERS; bit-exact verified on RTX 3060)
+    VICTORY_SHADER_OPT = '1983'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
-    # Textures: pool with no blocks made ahead, 16 ms a pass, no catch-up, levels not on demand (sharp)
-    VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-    VICTORY_TEXTURE_STAGE_MS = '16'; VICTORY_LEVELS_ON_DEMAND = '0'
+    # Textures & VRAM (12 GB RTX 3060: fullest-block packing, dead eviction, max VRAM reserve)
+    VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '4'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
+    VICTORY_TEXTURE_STAGE_MS = '16'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '92'; VICTORY_TEXTURE_MAX = '2048'
+    VICTORY_VRAM_RESERVE = 'max'; VICTORY_POOL_FULLEST = '1'; VICTORY_TEXTURE_DEAD = '1'; VICTORY_TEXTURE_FAVOR_REUSED = '1'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'
     # Descriptor heaps' records
