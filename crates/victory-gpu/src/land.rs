@@ -331,15 +331,19 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     POOL.get_or_init(|| Pool::new("victory-land", threads())).each(count, f);
 }
 
+/// How many threads [`each_under`] uses (`VICTORY_UNDER_THREADS`, 6 with this one).
+pub(crate) fn under_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize).clamp(1, 16)
+    })
+}
+
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
 /// (`VICTORY_UNDER_THREADS`, 6 with this one).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
-        Pool::new("victory-under", threads.clamp(1, 16))
-    })
-    .each(count, f);
+    POOL.get_or_init(|| Pool::new("victory-under", under_threads())).each(count, f);
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads

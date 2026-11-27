@@ -79,7 +79,7 @@ $settings = @{
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     VICTORY_PIPELINE_WORKERS = '4'; VICTORY_WIDE_THREADS = '6'; VICTORY_UNDER_THREADS = '4'; VICTORY_VIEW_THREADS = '4'; VICTORY_LAND_THREADS = '4'
     VICTORY_HELPER_PRIORITY = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_PORT_CONSTANTS = '0'
-    VICTORY_CARD_COMPARE_EVERY = '120'; VICTORY_CARD_COMPARE_HOT_SPAN = '60'; VICTORY_FAULT_UNLOCKED = '1'; VICTORY_PLACED_READS = '0'
+    VICTORY_CARD_COMPARE_EVERY = '120'; VICTORY_CARD_COMPARE_HOT_SPAN = '60'; VICTORY_FAULT_UNLOCKED = '1'; VICTORY_PLACED_READS = '1'
     # Exact DXIL shader optimizer passes (EXT_FOLD + MEM_FWD + LICM + BARRIERS; bit-exact verified on RTX 3060)
     VICTORY_SHADER_OPT = '1983'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
@@ -138,8 +138,8 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or -not $NoFrameGenReady)) {
     }
     if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
-    if ($FrameGen) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = '82' }
-    elseif (-not $NoFrameGenReady) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = '86' }
+    if ($FrameGen) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = '88' }
+    elseif (-not $NoFrameGenReady) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = '90' }
 }
 if ($fpsWanted -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 foreach ($k in $menu.Keys) {

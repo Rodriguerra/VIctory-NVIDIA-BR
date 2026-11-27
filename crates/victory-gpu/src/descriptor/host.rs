@@ -3631,6 +3631,21 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's), returning
     /// any replaced resource for the caller to retire (optionally batched).
+    /// Takes a borrow so callers avoid COM `AddRef`/`Release` atomic traffic
+    /// when the slot already holds the same resource.
+    fn keep_returning_ref(&self, index: u32, resource: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
+        let slot = self.kept.get(index as usize)?;
+        use windows::core::Interface;
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        // The same again: nothing to clone or retire.
+        if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+            return None;
+        }
+        std::mem::replace(&mut *slot, resource.cloned())
+    }
+
+    /// Slot `index` now views `resource` (or nothing of the host's), returning
+    /// any replaced resource for the caller to retire (optionally batched).
     fn keep_returning(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
         let slot = self.kept.get(index as usize)?;
         use windows::core::Interface;
@@ -3876,7 +3891,7 @@ impl HostHeap {
         }
         self.twin_made(index, twin.is_some());
         self.write_stride(index, 0);
-        if let Some(old) = self.keep_returning(index, holds.then(|| buffer.clone())) {
+        if let Some(old) = self.keep_returning_ref(index, holds.then_some(buffer)) {
             retired.push(old);
         }
     }

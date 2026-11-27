@@ -532,9 +532,108 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     })
 }
 
+/// Indexed view of [`Writer`]s for `O(1)` fast-path + `O(log W)` [`Self::holder`]
+/// lookups across thousands of constant-buffer fills per submission.
+struct WriterIndex {
+    none: Vec<(usize, usize)>,
+    by_shadow: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>,
+    /// Safe `[from, to)` sub-span guaranteed to intersect only this single
+    /// non-in-place `Shadow` and no `none` or other shadow ranges.
+    last: Option<(usize, usize, Arc<Shadow>)>,
+}
+
+impl WriterIndex {
+    fn new(writers: Vec<Writer>) -> Self {
+        let mut none = Vec::new();
+        let mut by_shadow: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
+        for w in writers {
+            match w.shadow {
+                None => none.push((w.from, w.to)),
+                Some(s) => {
+                    if let Some((_, ranges)) = by_shadow.iter_mut().find(|(k, _)| Arc::ptr_eq(k, &s)) {
+                        ranges.push((w.from, w.to));
+                    } else {
+                        by_shadow.push((s, vec![(w.from, w.to)]));
+                    }
+                }
+            }
+        }
+        let mut merged_none = Vec::new();
+        if !none.is_empty() {
+            join_ranges(&mut merged_none, none);
+        }
+        for (_, ranges) in &mut by_shadow {
+            let raw = std::mem::take(ranges);
+            join_ranges(ranges, raw);
+        }
+        Self { none: merged_none, by_shadow, last: None }
+    }
+
+    fn push_copy(&mut self, shadow: Arc<Shadow>, from: usize, to: usize) {
+        self.last = None;
+        if let Some((_, ranges)) = self.by_shadow.iter_mut().find(|(k, _)| Arc::ptr_eq(k, &shadow)) {
+            join_ranges(ranges, [(from, to)]);
+        } else {
+            self.by_shadow.push((shadow, vec![(from, to)]));
+        }
+    }
+
+    fn holder(&mut self, from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+        if let Some((a, b, ref s)) = self.last
+            && from >= a
+            && to <= b
+        {
+            return Ok(s.clone());
+        }
+        if touches(&self.none, from, to) {
+            return Err("a read-back or a value behind a flight is written there");
+        }
+        let mut found: Option<usize> = None;
+        for (idx, (_, ranges)) in self.by_shadow.iter().enumerate() {
+            if touches(ranges, from, to) {
+                if found.is_some() {
+                    return Err("flights write it through two host copies");
+                }
+                found = Some(idx);
+            }
+        }
+        let (shadow, matched_idx) = match found {
+            Some(idx) => (self.by_shadow[idx].0.clone(), Some(idx)),
+            None => (crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?, None),
+        };
+        let (start, len) = shadow.span();
+        if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
+            return Err("no host copy holds all of it");
+        }
+        if let Some(idx) = matched_idx {
+            let ranges = &self.by_shadow[idx].1;
+            let pos = ranges.partition_point(|&(_, end)| end <= from);
+            if let Some(&(ra, rb)) = ranges.get(pos)
+                && ra <= from
+                && to <= rb
+            {
+                let ca = ra.max(start as usize);
+                let cb = rb.min((start + len) as usize);
+                if ca < cb
+                    && !touches(&self.none, ca, cb)
+                    && self
+                        .by_shadow
+                        .iter()
+                        .enumerate()
+                        .all(|(j, (_, other))| j == idx || !touches(other, ca, cb))
+                {
+                    self.last = Some((ca, cb, shadow.clone()));
+                }
+            }
+        }
+        Ok(shadow)
+    }
+}
+
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
+#[cfg(test)]
 fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
     for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
@@ -634,21 +733,40 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     (place(reader)? >= cut).then_some(cut)
 }
 
-/// Whether every page of `[from, to)` can be read (through the kernel:
-/// asking Windows walks the page tables, milliseconds in the title's heap).
-/// `known`: pages that could be, of the same submission: its fills' places
-/// lie eight to a page, and each was read whole to find out.
-fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
-    const PAGE: usize = 4096;
-    (from / PAGE..to.div_ceil(PAGE)).all(|page| {
-        known.contains_key(&page) || {
-            let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
-            if there {
-                known.insert(page, ());
-            }
-            there
+/// Per-submission cache of readable 4 KiB pages with a single-page fast path
+/// (fills sit ~8 per page, so ~87% of probes hit `last` without hashing).
+struct PageCache {
+    last: usize,
+    known: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+}
+
+impl PageCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            last: usize::MAX,
+            known: std::collections::HashSet::with_capacity_and_hasher(cap, Default::default()),
         }
-    })
+    }
+
+    fn mapped(&mut self, from: usize, to: usize) -> bool {
+        const PAGE: usize = 4096;
+        let first = from / PAGE;
+        let last = to.div_ceil(PAGE);
+        if first + 1 == last && first == self.last {
+            return true;
+        }
+        for page in first..last {
+            if page == self.last || self.known.contains(&page) {
+                continue;
+            }
+            if !read_into((page * PAGE).max(from) as *const u8, &mut [0]) {
+                return false;
+            }
+            self.known.insert(page);
+            self.last = page;
+        }
+        true
+    }
 }
 
 /// A table by addresses and numbers of ours.
@@ -671,6 +789,8 @@ struct Op {
     /// Its place in the buffer between.
     at: u64,
     level: u32,
+    /// True only for the first op that claimed `at` at this `level`.
+    first_read: bool,
     to: To,
 }
 
@@ -763,11 +883,11 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
-/// for the submission to run first, and the steps the CPU leaves out (their
-/// list by address, their place in it).
+/// for the submission to run first, and the steps the CPU leaves out as a
+/// compact per-list bitset `(list_ptr, bit_words)`.
 pub(super) struct Taken {
     own: Own,
-    steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    steps: Vec<(usize, Vec<u64>)>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
 }
 
@@ -778,7 +898,13 @@ impl Taken {
 
     /// Whether step `i` of `list` is done by this.
     pub(super) fn takes(&self, list: &HostList, i: usize) -> bool {
-        self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
+        let ptr = std::ptr::from_ref(list) as usize;
+        let word = i >> 6;
+        self.steps
+            .iter()
+            .find(|(p, _)| *p == ptr)
+            .and_then(|(_, bits)| bits.get(word))
+            .is_some_and(|w| (w & (1u64 << (i & 63))) != 0)
     }
 
     fn copied(&self) -> impl Iterator<Item = Writer> {
@@ -846,7 +972,7 @@ impl Host {
             return Ok(None);
         }
         spent.next("steps on the card: what holds their bytes");
-        let mut writers = {
+        let mut writers = WriterIndex::new({
             let line = line();
             let mut all = writers(&line.line);
             all.extend(line.landing.iter().map(|w| Writer {
@@ -854,15 +980,12 @@ impl Host {
                 ..*w
             }));
             all
-        };
+        });
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
-        let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::with_capacity_and_hasher(chosen.len().min(2048), Default::default());
-        // Some 2,800 fills a frame, of a few hundred places: what holds each
-        // is looked for once, as long as no copy is added to the writers.
-        let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::with_capacity_and_hasher(chosen.len().min(1024), Default::default());
-        let mut room = HashMap::default();
+        let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::with_capacity_and_hasher(chosen.len().min(4096), Default::default());
+        let mut room = PageCache::new((chosen.len() / 8).clamp(64, 2048));
         let mut end = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
@@ -874,48 +997,35 @@ impl Host {
             if len == 0 {
                 return Err("nothing to read");
             }
-            let from = match held.get(&(src, len)) {
-                Some(from) => from.clone(),
-                None => {
-                    let from = holder(&writers, src, src + len)?;
-                    held.insert((src, len), from.clone());
-                    from
-                }
-            };
+            let from = writers.holder(src, src + len)?;
             let place = (Arc::as_ptr(&from) as usize, src, len, level);
-            let at = match places.get(&place) {
-                Some(&at) => at,
+            let (at, first_read) = match places.get(&place) {
+                Some(&at) => (at, false),
                 None => {
                     if end + len as u64 > BETWEEN {
                         return Err("too much at once");
                     }
-                    if !mapped(src, src + len, &mut room) {
+                    if !room.mapped(src, src + len) {
                         return Err("not all of what it reads is mapped");
                     }
                     let at = end;
                     end = (end + len as u64).next_multiple_of(256);
                     places.insert(place, at);
-                    at
+                    (at, true)
                 }
             };
             let to = match does[i] {
                 Does::Copy { .. } => {
-                    let to = holder(&writers, dst, dst + len)?;
+                    let to = writers.holder(dst, dst + len)?;
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
-                    if !mapped(dst, dst + len, &mut room) {
+                    if !room.mapped(dst, dst + len) {
                         return Err("not all of what it writes is mapped");
                     }
                     // What the steps behind it read of it is in that host
                     // copy, or nowhere.
-                    writers.push(Writer {
-                        shadow: Some(to.clone()),
-                        from: dst,
-                        to: dst + len,
-                        copy: true,
-                    });
-                    held.clear();
+                    writers.push_copy(to.clone(), dst, dst + len);
                     To::Copy(to, dst)
                 }
                 _ => match fill_to(runs, steps[i]) {
@@ -929,6 +1039,7 @@ impl Host {
                 len,
                 at,
                 level,
+                first_read,
                 to,
             });
         }
@@ -964,15 +1075,15 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
+        let mut reads = Vec::with_capacity(places.len());
+        let mut writes = Vec::with_capacity(copied.len());
         for level in 0..=levels {
-            let mut reads = Vec::new();
-            let mut writes = Vec::new();
+            reads.clear();
+            writes.clear();
             for op in ops.iter().filter(|op| op.level == level) {
                 let len = op.len as u64;
-                let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
-                // (Each place once.)
-                if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
-                    reads.push(read);
+                if op.first_read {
+                    reads.push((&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len));
                 }
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
@@ -986,37 +1097,60 @@ impl Host {
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
-        // (11,000 slots a frame in a street, two descriptors each: on
-        // several threads, a slot always on the same one, in the steps'
-        // order. Acquires SHADER_HEAPS once per worker instead of per slot.)
-        let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
+        // (9,000-11,000 slots a frame in a street, two descriptors each: single-pass
+        // pre-partition by slot/4 into `under_threads()` buckets so each worker
+        // touches only its own compact slice and acquires SHADER_HEAPS once.)
+        let parts = if ops.len() < 256 { 1 } else { crate::land::under_threads().clamp(1, 8) };
+        if parts == 1 {
             crate::descriptor::constant_slots(
                 &own.between,
                 gpu,
-                ops.iter().filter_map(|op| {
-                    if let To::Slot(heap, index) = &op.to
-                        && *index as usize / 4 % parts == part
-                    {
-                        Some((*heap, *index, op.at, op.len as u32))
-                    } else {
-                        None
-                    }
+                ops.iter().filter_map(|op| match &op.to {
+                    To::Slot(heap, index) => Some((*heap, *index, op.at, op.len as u32)),
+                    _ => None,
                 }),
             );
-        });
+        } else {
+            let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
+                (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
+            for op in &ops {
+                if let To::Slot(heap, index) = &op.to {
+                    buckets[(*index as usize / 4) % parts].push((*heap, *index, op.at, op.len as u32));
+                }
+            }
+            crate::land::each_under(parts, &|part| {
+                let bucket = &buckets[part];
+                if !bucket.is_empty() {
+                    crate::descriptor::constant_slots(&own.between, gpu, bucket.iter().copied());
+                }
+            });
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
+        // Build compact per-list bitset of taken step indices (replaces 9,000-entry HashSet).
+        let mut taken_steps: Vec<(usize, Vec<u64>)> = Vec::with_capacity(runs.len());
+        for &(i, _) in &chosen {
+            let (ptr, _, step_idx) = steps[i];
+            let word = step_idx >> 6;
+            let bit = 1u64 << (step_idx & 63);
+            let bits = match taken_steps.iter_mut().find(|(p, _)| *p == ptr) {
+                Some((_, bits)) => bits,
+                None => {
+                    taken_steps.push((ptr, Vec::new()));
+                    &mut taken_steps.last_mut().unwrap().1
+                }
+            };
+            if bits.len() <= word {
+                bits.resize(word + 1, 0);
+            }
+            bits[word] |= bit;
+        }
         spent.end();
-        Ok(Some(Taken {
-            own,
-            steps: chosen.iter().map(|&(i, _)| (steps[i].0, steps[i].2)).collect(),
-            copied,
-        }))
+        Ok(Some(Taken { own, steps: taken_steps, copied }))
     }
 
     /// A list of ours open for recording, and its buffer.
