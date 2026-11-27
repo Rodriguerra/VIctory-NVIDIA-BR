@@ -8615,18 +8615,25 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+        let due_len = due.len();
+        crate::shadow::wide_each_chunked(spans.len() + due_len, due_len, 32, move |range| {
+            let mut skipped = 0u64;
+            for idx in range {
+                // The textures first: they are the longer pieces.
+                let Some(i) = idx.checked_sub(due_len) else {
+                    due[idx].refresh();
+                    continue;
+                };
+                let (shadow, from, to) = &spans[i];
+                if many && shadow.nothing_new(*from, *to - *from) {
+                    skipped += 1;
+                    continue;
+                }
+                Self::update(shadow, *from, *to);
             }
-            Self::update(shadow, *from, *to);
+            if skipped > 0 {
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            }
         });
         if ahead {
             crate::watch::ask_ahead_done();

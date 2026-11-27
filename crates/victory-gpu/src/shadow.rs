@@ -1545,9 +1545,17 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`] (`VICTORY_WIDE_THREADS`, 1..=32;
+/// default half the logical cores clamped 2..=8).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_WIDE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 32))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 8))
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -1605,7 +1613,11 @@ fn wide(jobs: Vec<Job>) {
     // meanwhile looks at the queue before it sleeps again, and this thread
     // takes what nobody took.
     let wake = (jobs.len() - 1).min(wide_threads());
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let left = Arc::new((
+        std::sync::atomic::AtomicUsize::new(jobs.len()),
+        Mutex::new(()),
+        std::sync::Condvar::new(),
+    ));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
@@ -1613,10 +1625,9 @@ fn wide(jobs: Vec<Job>) {
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if left.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _g = left.1.lock().unwrap_or_else(|e| e.into_inner());
+                    left.2.notify_all();
                 }
             }));
         }
@@ -1636,10 +1647,12 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    spin(|| left.0.load(Ordering::Acquire) == 0);
+    if left.0.load(Ordering::Acquire) > 0 {
+        let mut guard = left.1.lock().unwrap_or_else(|e| e.into_inner());
+        while left.0.load(Ordering::Acquire) > 0 {
+            guard = left.2.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -1653,19 +1666,53 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    let chunk = if n >= 128 { 16 } else { 1 };
+    wide_each_chunked(n, 0, chunk, move |range| {
+        for i in range {
+            work(i);
+        }
+    });
+}
+
+/// Like [`wide_each`], handing out indices `0..head_single` one at a time
+/// (for heavier leading items like texture refreshes) and the rest in
+/// contiguous ranges of `chunk` to minimize cross-core atomic contention.
+pub(crate) fn wide_each_chunked(
+    n: usize,
+    head_single: usize,
+    chunk: usize,
+    work: impl Fn(std::ops::Range<usize>) + Send + Sync + 'static,
+) {
+    if n == 0 {
+        return;
+    }
+    let chunk = chunk.max(1);
+    let head = head_single.min(n);
+    let tail = n - head;
+    let total_units = head + tail.div_ceil(chunk);
+    if total_units <= 1 {
+        work(0..n);
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
+    let threads = (wide_threads() + 1).min(total_units);
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
+                    let u = next.fetch_add(1, Ordering::Relaxed);
+                    if u >= total_units {
                         break;
                     }
-                    work(i);
+                    let range = if u < head {
+                        u..(u + 1)
+                    } else {
+                        let start = head + (u - head) * chunk;
+                        start..(start + chunk).min(n)
+                    };
+                    work(range);
                 }
             }) as Job
         })
