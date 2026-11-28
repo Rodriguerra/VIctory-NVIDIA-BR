@@ -112,9 +112,15 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
-    /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
-    /// 0 not known yet, 1 no, 2 yes.
+    /// Whether its title memory is write-combined / GPU-readonly for copy-back
+    /// filtering (`Shadow::resolve_write_policy`):
+    /// 0 not known yet, 1 full copy-back, 2 whole copy skipped, 3 partial
+    /// copy-back (`back_spans` holds the non-skipped sub-ranges).
     wc: AtomicU8,
+    /// When `wc == 3`, sorted disjoint `[lo, hi)` title-address sub-ranges of
+    /// this copy that still need shader write-back (excluding `GPU_READONLY`
+    /// and, under `VICTORY_WC_NO_BACK`, `WRITE_COMBINED` sub-ranges).
+    back_spans: std::sync::OnceLock<Box<[(u64, u64)]>>,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
@@ -2361,6 +2367,12 @@ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
 static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 
+/// Title memory the title asked for GPU-read-only (`PAGE_GRAPHICS_READONLY`
+/// 0x1000, `PAGE_GRAPHICS_EXECUTE` 0x4000, `PAGE_GRAPHICS_EXECUTE_READ`
+/// 0x8000 without GPU write bits), as `[start, end)`. On Xbox Series X|S
+/// hardware, shaders cannot legally write to these pages.
+static GPU_READONLY: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
 /// The title asked for `[at, at + len)` write-combined: its CPU writes the
 /// memory and does not read it (reads of such memory are uncached on the
 /// console, the GDK's read-back memory is cacheable).
@@ -2372,18 +2384,78 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
     all.push((at as u64, (at + len) as u64));
 }
 
+/// The title asked for `[at, at + len)` GPU-read-only (`PAGE_GRAPHICS_READONLY`
+/// / `PAGE_GRAPHICS_EXECUTE_READ` without GPU write bits).
+pub fn title_memory_gpu_readonly(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    all.push((at as u64, (at + len) as u64));
+}
+
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
-/// write-combined regions in it are forgotten.
+/// write-combined and GPU-read-only regions in it are forgotten.
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
     let (at, end) = (at as u64, at.saturating_add(len) as u64);
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.retain(|&(from, to)| {
+    let retain = |&(from, to): &(u64, u64)| {
         if len == 0 {
             from != at
         } else {
             to <= at || from >= end
         }
-    });
+    };
+    WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner()).retain(retain);
+    GPU_READONLY.write().unwrap_or_else(|e| e.into_inner()).retain(retain);
+}
+
+/// Subtracts every `[s, e)` in `skips` from `[start, end)`, returning sorted
+/// disjoint remaining `[lo, hi)` sub-ranges.
+fn subtract_ranges(start: u64, end: u64, skips: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if start >= end {
+        return Vec::new();
+    }
+    let mut parts = vec![(start, end)];
+    for &(s, e) in skips {
+        if e <= start || s >= end {
+            continue;
+        }
+        let mut next = Vec::with_capacity(parts.len() + 1);
+        for (a, b) in parts {
+            if e <= a || s >= b {
+                next.push((a, b));
+                continue;
+            }
+            if a < s {
+                next.push((a, s));
+            }
+            if e < b {
+                next.push((e, b));
+            }
+        }
+        parts = next;
+        if parts.is_empty() {
+            break;
+        }
+    }
+    parts
+}
+
+/// Computes the sub-ranges of `[start, start + len)` that remain eligible for
+/// shader write-back after excluding `GPU_READONLY` ranges and (when `skip_wc`
+/// is true) `WRITE_COMBINED` ranges.
+fn writable_back_spans(start: u64, len: u64, skip_wc: bool) -> Vec<(u64, u64)> {
+    let end = start.saturating_add(len);
+    let mut skips: Vec<(u64, u64)> = Vec::new();
+    {
+        let ro = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+        skips.extend(ro.iter().copied().filter(|&(s, e)| e > start && s < end));
+    }
+    if skip_wc {
+        let wc = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+        skips.extend(wc.iter().copied().filter(|&(s, e)| e > start && s < end));
+    }
+    subtract_ranges(start, end, &skips)
 }
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
@@ -3454,6 +3526,7 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
+            back_spans: std::sync::OnceLock::new(),
             mapped: false,
             place: None,
         }
@@ -3484,41 +3557,99 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
-        // Write-combined title memory, which the title's CPU does not read
-        // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
-        // which the CPU would read through the bus): what shaders write stays
-        // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
-            && self.write_combined()
-        {
-            self.written.store(true, Ordering::Relaxed);
-            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+        let len = len.min(self.left(address));
+        if len == 0 {
             return;
         }
+        let mode = match self.wc.load(Ordering::Acquire) {
+            0 => self.resolve_write_policy(),
+            m => m,
+        };
+        match mode {
+            2 => {
+                // Whole buffer skipped (write-combined under VICTORY_WC_NO_BACK
+                // or GPU-read-only): shaders still own its card copy if WC.
+                self.written.store(true, Ordering::Relaxed);
+                WC_LEFT.fetch_add(len, Ordering::Relaxed);
+                return;
+            }
+            3 => {
+                // Mixed-protection buffer (e.g. the 174 MB 32-bit heap spanning
+                // 27 MB GPU-RO + 47 MB WC + 100 MB cached GPU-RW): only the
+                // non-skipped sub-ranges need write-back/compare/flights.
+                self.written.store(true, Ordering::Relaxed);
+                let req_lo = address;
+                let req_hi = address.saturating_add(len);
+                let mut kept_bytes = 0u64;
+                if let Some(spans) = self.back_spans.get() {
+                    for &(k_lo, k_hi) in spans.iter() {
+                        if k_hi <= req_lo {
+                            continue;
+                        }
+                        if k_lo >= req_hi {
+                            break;
+                        }
+                        let lo = req_lo.max(k_lo);
+                        let hi = req_hi.min(k_hi);
+                        if lo < hi {
+                            list.defer_gpu_write(self, lo as usize, (hi - lo) as usize);
+                            kept_bytes += hi - lo;
+                        }
+                    }
+                }
+                let skipped = len.saturating_sub(kept_bytes);
+                if skipped > 0 {
+                    WC_LEFT.fetch_add(skipped, Ordering::Relaxed);
+                }
+                return;
+            }
+            _ => {}
+        }
         self.written.store(true, Ordering::Relaxed);
-        let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
-    /// Whether all of the copy's title memory was asked for write-combined
-    /// ([`title_memory_write_combined`]); found once.
-    fn write_combined(&self) -> bool {
-        // 0 unknown, 1 no, 2 yes.
-        match self.wc.load(Ordering::Relaxed) {
-            1 => false,
-            2 => true,
-            _ => {
-                let wc = is_write_combined(self.start, self.len);
-                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
-                if wc {
-                    tracing::info!(
-                        start = format_args!("{:#x}", self.start),
-                        len = format_args!("{:#x}", self.len),
-                        "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
-                    );
-                }
-                wc
+    /// Resolves this copy's shader write-back policy once against Scarlett's
+    /// `GPU_READONLY` and `WRITE_COMBINED` page protection registries:
+    /// 1 = full write-back, 2 = whole copy skipped, 3 = partial (`back_spans`).
+    fn resolve_write_policy(&self) -> u8 {
+        let skip_wc = (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min())
+            || (self.mapped && !self.window);
+        let kept = writable_back_spans(self.start, self.len, skip_wc);
+        let end = self.start.saturating_add(self.len);
+        let (mode, kept_bytes) = if kept.is_empty() {
+            (2u8, 0u64)
+        } else if kept.len() == 1 && kept[0] == (self.start, end) {
+            (1u8, self.len)
+        } else {
+            let kept_bytes: u64 = kept.iter().map(|&(a, b)| b - a).sum();
+            let _ = self.back_spans.set(kept.into_boxed_slice());
+            (3u8, kept_bytes)
+        };
+        if self
+            .wc
+            .compare_exchange(0, mode, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            match mode {
+                2 => tracing::info!(
+                    start = format_args!("{:#x}", self.start),
+                    len = format_args!("{:#x}", self.len),
+                    "write-combined or GPU-readonly title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
+                ),
+                3 => tracing::info!(
+                    start = format_args!("{:#x}", self.start),
+                    len = format_args!("{:#x}", self.len),
+                    kept_mb = kept_bytes >> 20,
+                    skipped_mb = self.len.saturating_sub(kept_bytes) >> 20,
+                    spans = self.back_spans.get().map_or(0, |s| s.len()),
+                    "mixed-protection title buffer: clipping GPU-readonly/write-combined sub-ranges from copy-back"
+                ),
+                _ => {}
             }
+            mode
+        } else {
+            self.wc.load(Ordering::Acquire)
         }
     }
 
@@ -6090,7 +6221,10 @@ pub(crate) fn exact_line(frames: f64) {
 
 #[cfg(test)]
 mod write_combined_tests {
-    use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
+    use super::{
+        is_write_combined, title_memory_gpu_readonly, title_memory_write_combined,
+        writable_back_spans, write_combined_freed,
+    };
 
     /// A copy counts as write-combined only inside one such region, and not
     /// after the region is let go (part of it or the whole allocation).
@@ -6120,6 +6254,37 @@ mod write_combined_tests {
         assert!(
             !is_write_combined(other as u64, 0x1000),
             "the allocation released"
+        );
+    }
+
+    /// A mixed-protection buffer spanning GPU-readonly (27 MiB) + WC (47 MiB)
+    /// + cached GPU-RW (100 MiB) clips the first 74 MiB under `skip_wc=true`
+    /// and still clips the 27 MiB GPU-readonly region under `skip_wc=false`.
+    #[test]
+    fn mixed_protection_buffer_clips_gpu_readonly_and_wc_subranges() {
+        let base = 0x7e00_0000_0000usize;
+        let ro_len = 27usize << 20;
+        let wc_len = 47usize << 20;
+        let rw_len = 100usize << 20;
+        let total = (ro_len + wc_len + rw_len) as u64;
+        title_memory_gpu_readonly(base, ro_len);
+        title_memory_write_combined(base, ro_len);
+        title_memory_write_combined(base + ro_len, wc_len);
+
+        let kept_with_wc = writable_back_spans(base as u64, total, true);
+        assert_eq!(
+            kept_with_wc,
+            vec![((base + ro_len + wc_len) as u64, (base as u64) + total)]
+        );
+        let kept_without_wc = writable_back_spans(base as u64, total, false);
+        assert_eq!(
+            kept_without_wc,
+            vec![((base + ro_len) as u64, (base as u64) + total)]
+        );
+        write_combined_freed(base, ro_len + wc_len);
+        assert_eq!(
+            writable_back_spans(base as u64, total, true),
+            vec![(base as u64, (base as u64) + total)]
         );
     }
 }

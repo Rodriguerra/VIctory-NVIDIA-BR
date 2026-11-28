@@ -75,9 +75,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("VICTORY_HELPER_PRIORITY", "1"),
-    // Shader writes into big write-combined copies stay on the card
+    // Shader writes into >=256 KB write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
-    ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
+    ("VICTORY_WC_NO_BACK_MIN_KB", "256"),
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
     // Textures

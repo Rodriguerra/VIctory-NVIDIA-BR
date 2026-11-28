@@ -71,7 +71,7 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
-    # Submission and copy machinery (Super-Foxhound r15 znver3 tuned for Ryzen 5 5600X + RTX 3060 12 GB + ReBAR)
+    # Submission and copy machinery (Super-Foxhound r16 znver3 tuned for Ryzen 5 5600X + RTX 3060 12 GB + ReBAR)
     VICTORY_THIN = '1'; VICTORY_THIN_THREADS = '6'; VICTORY_JOIN_PARTS = '48'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '0'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_CARD_BUFFERS_MB = '1536'; VICTORY_WINDOWS_BAR_MB = '1024'
@@ -84,8 +84,8 @@ $settings = @{
     VICTORY_WATER_LIGHT = '0'
     # Exact DXIL shader optimizer passes (EXT_FOLD + MEM_FWD + LICM + BARRIERS; bit-exact verified on RTX 3060)
     VICTORY_SHADER_OPT = '1983'
-    # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
-    VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
+    # Shader writes into >=256 KB write-combined copies (and mixed-buffer GPU-RO/WC sub-ranges) stay on the card
+    VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '256'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
     # Textures & VRAM (12 GB RTX 3060: fullest-block packing, dead eviction, max VRAM reserve)

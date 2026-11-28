@@ -84,6 +84,28 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Records Scarlett graphics page protection traits (`PAGE_WRITECOMBINE` and
+/// GPU-read-only `PAGE_GRAPHICS_READONLY` / `PAGE_GRAPHICS_EXECUTE*` without
+/// write bits) for `[at, at + size)`.
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    if at == 0 || size == 0 {
+        return;
+    }
+    // Write-combined (0x400): memory the title's CPU writes and does not read.
+    if asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at, size);
+    }
+    // GPU-read-only per GDKX XMemVirtualAlloc: READONLY (0x1000), EXECUTE
+    // (0x4000), EXECUTE_READ (0x8000) without READWRITE (0x2000) or
+    // EXECUTE_READWRITE (0x10000). Excludes NOACCESS (0x800) used on initial
+    // unpopulated placeholders.
+    const GPU_RO_BITS: u32 = 0x1000 | 0x4000 | 0x8000;
+    const GPU_RW_BITS: u32 = 0x2000 | 0x10000;
+    if asked & GPU_RO_BITS != 0 && asked & GPU_RW_BITS == 0 {
+        victory_gpu::title_memory_gpu_readonly(at, size);
+    }
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -118,7 +140,13 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one on the host,
+            // but per GDKX `XMemVirtualAlloc` contract the console's page
+            // protection (`PAGE_WRITECOMBINE` 0x400, `PAGE_GRAPHICS_*`) is
+            // fixed on this replacement call rather than the initial
+            // `PAGE_NOACCESS` placeholder reservation.
+            note_gpu_protection(base as usize, size, asked);
+            note_protection(asked, kind, flags, base as usize, size);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -184,9 +212,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
-    // Write-combined: memory the title's CPU writes and does not read.
-    if !at.is_null() && asked & 0x400 != 0 {
-        victory_gpu::title_memory_write_combined(at as usize, size);
+    // Scarlett graphics page protections (write-combined / GPU-read-only).
+    if !at.is_null() {
+        note_gpu_protection(at as usize, size, asked);
     }
     // (the game asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
