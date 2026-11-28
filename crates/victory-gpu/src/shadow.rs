@@ -5616,8 +5616,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
         // memory that the CPU maps, no CPU's side, nothing sent, and what
-        // shaders write stays there ([`wc_bar`]).
+        // shaders write stays there ([`wc_bar`]). Respect `wc_no_back_min()` so
+        // small write-combined buffers (e.g. exposure results read back by the
+        // title CPU) keep their normal two-sided copy and never darken scenes.
         if wc_bar()
+            && size >= wc_no_back_min()
             && is_write_combined(key.0, len)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
