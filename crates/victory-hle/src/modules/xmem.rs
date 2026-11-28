@@ -158,6 +158,11 @@ pub extern "system" fn XMemVirtualAlloc(
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // Per GDKX 2026.10 `xmem.h`, `XMEM_CPU` (0x1) without `XMEM_GRAPHICS`
+    // bit 1 (0x2) and without `PAGE_GRAPHICS_*` protection bits is strictly
+    // CPU-only memory never mapped into GPU page tables: skip OS write-watch
+    // tracking and GPU allocation registration for it.
+    let cpu_only = (flags & 3 == 1) && (asked & 0x7_F800 == 0);
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
     if constrained {
@@ -165,7 +170,7 @@ pub extern "system" fn XMemVirtualAlloc(
         // The GPU side copies only the pages the title wrote since its last
         // copy (`victory_gpu`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        if kind & MEM_RESERVE_PLACEHOLDER == 0 && !cpu_only {
             kind |= MEM_WRITE_WATCH;
         }
     }
@@ -209,7 +214,7 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
-    if !at.is_null() && !placeholder {
+    if !at.is_null() && !placeholder && !cpu_only {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
     // Scarlett graphics page protections (write-combined / GPU-read-only).

@@ -116,6 +116,18 @@ impl Target {
         let copy = crate::resource::host_copy(resource)?;
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
+        if !layout.addressable() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::debug!(
+                    width = layout.desc.width,
+                    height = layout.desc.height,
+                    swizzle = layout.desc.swizzle.0,
+                    "skipping texture readback for non-addressable XOR swizzle layout"
+                );
+            });
+            return None;
+        }
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })

@@ -24,7 +24,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
-/// Result of [`Shadow::nothing_new_prepare`] for chunked `JOURNAL` checks.
+/// Compact (32-byte) result of [`Shadow::nothing_new_prepare`] for chunked
+/// `JOURNAL` checks: keeps stack arrays inside L1d cache and avoids copying
+/// per-page arrays on the common ranged/single-page paths.
 #[derive(Clone, Copy)]
 pub(crate) enum NothingNewState {
     Clean,
@@ -34,15 +36,16 @@ pub(crate) enum NothingNewState {
         to: usize,
         ranged: u64,
     },
-    Check {
+    CheckOne {
         from: usize,
         to: usize,
         first: usize,
-        ranged: u64,
-        pages: [u64; 16],
-        count: u8,
+        copied: u64,
     },
+    Recheck,
 }
+
+const _: () = assert!(size_of::<NothingNewState>() <= 40);
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -64,6 +67,11 @@ pub(crate) struct Shadow {
     /// after which it was last copied (0: never), paired with the two ranges
     /// taken whole (the last one and the longest) so both share one lock.
     copied: Mutex<(Vec<u64>, [(usize, usize, u64); 2])>,
+    /// Seqlock mirror of `copied.1` (`[from0, to0, at0, from1, to1, at1]`) so
+    /// [`Shadow::nothing_new_prepare`] reads whole-range copy timestamps without
+    /// acquiring `copied` on unchanged buffers.
+    ranged_seq: AtomicU64,
+    ranged_fast: [AtomicU64; 6],
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -791,18 +799,34 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     done
 }
 
-/// Copies of memory (from, to, bytes: apart), on several threads if they are
-/// many.
+/// Copies of memory (from, to, bytes: apart), on several threads when the
+/// total exceeds 512 KiB (split into 256 KiB chunks via [`wide_each`] with no
+/// per-job heap `Box` allocations).
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
+    const WIDE_MIN: usize = 512 << 10;
+    const CHUNK: usize = 256 << 10;
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
+    if bytes <= WIDE_MIN {
+        for (src, dst, len) in copies {
+            // SAFETY: the caller's ranges.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
         return;
     }
+    let mut parts: Vec<(usize, usize, usize)> = Vec::with_capacity(bytes / CHUNK + copies.len());
     for (src, dst, len) in copies {
-        // SAFETY: the caller's ranges.
-        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        let mut at = 0usize;
+        while at < len {
+            let n = CHUNK.min(len - at);
+            parts.push((src + at, dst + at, n));
+            at += n;
+        }
     }
+    wide_each(parts.len(), move |i| {
+        let (src, dst, len) = parts[i];
+        // SAFETY: the caller's non-overlapping ranges, sliced apart.
+        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+    });
 }
 
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
@@ -3534,6 +3558,8 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new((vec![0; pages as usize], Default::default())),
+            ranged_seq: AtomicU64::new(0),
+            ranged_fast: [const { AtomicU64::new(0) }; 6],
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -4414,6 +4440,35 @@ impl Shadow {
         same
     }
 
+    /// Lock-free seqlock read of `copied.1` for `[from, to)`. Returns `None`
+    /// only if no whole-range copy has been recorded yet or a concurrent writer
+    /// is updating the two entries.
+    #[inline]
+    fn ranged_fast_in(&self, from: usize, to: usize) -> Option<u64> {
+        let s1 = self.ranged_seq.load(Ordering::Acquire);
+        if s1 == 0 || (s1 & 1) != 0 {
+            return None;
+        }
+        let f0 = self.ranged_fast[0].load(Ordering::Relaxed) as usize;
+        let t0 = self.ranged_fast[1].load(Ordering::Relaxed) as usize;
+        let a0 = self.ranged_fast[2].load(Ordering::Relaxed);
+        let f1 = self.ranged_fast[3].load(Ordering::Relaxed) as usize;
+        let t1 = self.ranged_fast[4].load(Ordering::Relaxed) as usize;
+        let a1 = self.ranged_fast[5].load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.ranged_seq.load(Ordering::Relaxed) != s1 {
+            return None;
+        }
+        let mut best = 0u64;
+        if f0 <= from && to <= t0 && a0 > best {
+            best = a0;
+        }
+        if f1 <= from && to <= t1 && a1 > best {
+            best = a1;
+        }
+        Some(best)
+    }
+
     /// Prepared state for chunked [`Shadow::nothing_new`] checks under one
     /// shared `JOURNAL` read guard without holding `self.copied` across it.
     pub(crate) fn nothing_new_prepare(&self, address: usize, len: usize) -> NothingNewState {
@@ -4433,44 +4488,30 @@ impl Shadow {
         {
             return NothingNewState::Dirty;
         }
+        // Fast lock-free check against the two cached whole-range copies.
+        if let Some(ranged) = self.ranged_fast_in(from, to)
+            && ranged > 0
+        {
+            return NothingNewState::CheckRanged { from, to, ranged };
+        }
         let base = start / PAGE;
         let first = from / PAGE;
         let last = to.div_ceil(PAGE);
-        let count = last - first;
-        if count > 16 {
-            let ranged = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                Self::ranged_in(&copied.1, from, to)
-            };
-            if ranged > 0 {
-                return NothingNewState::CheckRanged { from, to, ranged };
-            }
-            return if self.nothing_new(address, len) {
-                NothingNewState::Clean
-            } else {
-                NothingNewState::Dirty
-            };
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = Self::ranged_in(&copied.1, from, to);
+        if ranged > 0 {
+            return NothingNewState::CheckRanged { from, to, ranged };
         }
-        let mut pages = [0u64; 16];
-        let ranged = {
-            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(taken) = first.checked_sub(base).and_then(|off| copied.0.get(off..last - base)) else {
+        if last == first + 1 {
+            let Some(&at) = first.checked_sub(base).and_then(|off| copied.0.get(off)) else {
                 return NothingNewState::Dirty;
             };
-            pages[..count].copy_from_slice(taken);
-            Self::ranged_in(&copied.1, from, to)
-        };
-        if ranged == 0 && pages[..count].iter().any(|&at| at == 0) {
-            return NothingNewState::Dirty;
+            if at == 0 {
+                return NothingNewState::Dirty;
+            }
+            return NothingNewState::CheckOne { from, to, first, copied: at };
         }
-        NothingNewState::Check {
-            from,
-            to,
-            first,
-            ranged,
-            pages,
-            count: count as u8,
-        }
+        NothingNewState::Recheck
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
@@ -4639,6 +4680,15 @@ impl Shadow {
             if to - from >= copied.1[1].1 - copied.1[1].0 {
                 copied.1[1] = (from, to, now);
             }
+            // Publish to the lock-free seqlock mirror (single writer under `copied`).
+            self.ranged_seq.fetch_add(1, Ordering::Release);
+            self.ranged_fast[0].store(copied.1[0].0 as u64, Ordering::Relaxed);
+            self.ranged_fast[1].store(copied.1[0].1 as u64, Ordering::Relaxed);
+            self.ranged_fast[2].store(copied.1[0].2, Ordering::Relaxed);
+            self.ranged_fast[3].store(copied.1[1].0 as u64, Ordering::Relaxed);
+            self.ranged_fast[4].store(copied.1[1].1 as u64, Ordering::Relaxed);
+            self.ranged_fast[5].store(copied.1[1].2, Ordering::Relaxed);
+            self.ranged_seq.fetch_add(1, Ordering::Release);
         }
         bytes
     }

@@ -62,6 +62,7 @@ impl Journal {
             self.latest_write = now;
         }
         let before = self.written.insert(page, now).unwrap_or(0);
+        self.written_fast.insert(page, now);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -124,6 +125,9 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// O(1) hash mirror of `written` for small (`1..=4` page) hot lookups in
+    /// `nothing_new_*` and `writes` without B-tree pointer chasing.
+    written_fast: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -150,6 +154,7 @@ struct Journal {
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
+    written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -751,7 +756,19 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| -> Vec<(usize, u64)> {
+        if last - first <= 4 {
+            let mut out = Vec::with_capacity(last - first);
+            for p in first..last {
+                if let Some(&w) = j.written_fast.get(&p) {
+                    out.push((p, w));
+                }
+            }
+            out
+        } else {
+            j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
+        }
+    };
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
@@ -871,13 +888,40 @@ pub(crate) fn nothing_new_in(
         if bound >= j.latest_write {
             return true;
         }
-        return j.written.get(&first).is_none_or(|&write| write <= bound);
+        return j.written_fast.get(&first).is_none_or(|&write| write <= bound);
+    }
+    if last - first <= 4 {
+        return (first..last).all(|page| {
+            j.written_fast
+                .get(&page)
+                .is_none_or(|&write| write <= taken[page - first].max(ranged))
+        });
     }
     j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
 }
 
+/// Single-page fast check under an already-held [`JournalGuard`].
+pub(crate) fn nothing_new_one_in(guard: &JournalGuard, start: usize, end: usize, page: usize, copied: u64) -> bool {
+    if copied == 0 {
+        return false;
+    }
+    let known = published(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, page, page + 1, 1);
+    }
+    let j = &guard.0;
+    if !known && !ahead_contains(&j.ahead, page, page + 1) {
+        return false;
+    }
+    if copied >= j.latest_write {
+        return true;
+    }
+    j.written_fast.get(&page).is_none_or(|&write| write <= copied)
+}
+
 /// Ranged-only fast check under an already-held [`JournalGuard`] for buffers
-/// larger than the inline page array when `ranged > 0`.
+/// with `ranged > 0`.
 pub(crate) fn nothing_new_ranged_in(guard: &JournalGuard, start: usize, end: usize, ranged: u64) -> bool {
     if ranged == 0 {
         return false;
@@ -896,7 +940,10 @@ pub(crate) fn nothing_new_ranged_in(guard: &JournalGuard, start: usize, end: usi
         return true;
     }
     if last == first + 1 {
-        return j.written.get(&first).is_none_or(|&write| write <= ranged);
+        return j.written_fast.get(&first).is_none_or(|&write| write <= ranged);
+    }
+    if last - first <= 4 {
+        return (first..last).all(|page| j.written_fast.get(&page).is_none_or(|&write| write <= ranged));
     }
     j.written.range(first..last).all(|(_, &write)| write <= ranged)
 }
@@ -3388,6 +3435,7 @@ mod parts_tests {
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
             written: BTreeMap::new(),
+            written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,

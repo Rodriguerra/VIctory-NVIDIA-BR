@@ -9665,8 +9665,9 @@ impl Batch {
                 }
                 return;
             }
-            // Chunked nothing_new (64 per chunk): extract copied timestamps without
-            // holding JOURNAL, then evaluate all Check/CheckRanged under ONE JOURNAL read lock.
+            // Chunked nothing_new (64 per chunk): extract compact 32-byte states
+            // without holding JOURNAL, then evaluate all CheckRanged/CheckOne
+            // under ONE JOURNAL read lock.
             let base_i = range.start - due_len;
             let count = range.end - range.start;
             let mut states = [crate::shadow::NothingNewState::Dirty; 64];
@@ -9676,7 +9677,7 @@ impl Batch {
                 let st = shadow.nothing_new_prepare(*from, *to - *from);
                 if matches!(
                     st,
-                    crate::shadow::NothingNewState::Check { .. } | crate::shadow::NothingNewState::CheckRanged { .. }
+                    crate::shadow::NothingNewState::CheckOne { .. } | crate::shadow::NothingNewState::CheckRanged { .. }
                 ) {
                     need_journal = true;
                 }
@@ -9691,6 +9692,7 @@ impl Batch {
                     match states[k] {
                         crate::shadow::NothingNewState::Clean => skipped += 1,
                         crate::shadow::NothingNewState::Dirty => dirty_mask |= 1u64 << k,
+                        crate::shadow::NothingNewState::Recheck => recheck_mask |= 1u64 << k,
                         crate::shadow::NothingNewState::CheckRanged { from, to, ranged } => {
                             if crate::watch::nothing_new_ranged_in(&j, from, to, ranged) {
                                 #[cfg(feature = "diagnostics")]
@@ -9704,8 +9706,8 @@ impl Batch {
                                 recheck_mask |= 1u64 << k;
                             }
                         }
-                        crate::shadow::NothingNewState::Check { from, to, first, ranged, pages, count: n } => {
-                            if crate::watch::nothing_new_in(&j, from, to, first, &pages[..n as usize], ranged) {
+                        crate::shadow::NothingNewState::CheckOne { from, to, first, copied } => {
+                            if crate::watch::nothing_new_one_in(&j, from, to, first, copied) {
                                 #[cfg(feature = "diagnostics")]
                                 {
                                     use crate::copystat::{C, add};
@@ -9723,6 +9725,7 @@ impl Batch {
                 for k in 0..count {
                     match states[k] {
                         crate::shadow::NothingNewState::Clean => skipped += 1,
+                        crate::shadow::NothingNewState::Recheck => recheck_mask |= 1u64 << k,
                         _ => dirty_mask |= 1u64 << k,
                     }
                 }
@@ -9873,7 +9876,7 @@ impl Batch {
             let st = shadow.nothing_new_prepare(*from, *to - *from);
             if matches!(
                 st,
-                crate::shadow::NothingNewState::Check { .. } | crate::shadow::NothingNewState::CheckRanged { .. }
+                crate::shadow::NothingNewState::CheckOne { .. } | crate::shadow::NothingNewState::CheckRanged { .. }
             ) {
                 need_journal = true;
             }
@@ -9887,6 +9890,7 @@ impl Batch {
                 match states[k] {
                     crate::shadow::NothingNewState::Clean => keep[k] = false,
                     crate::shadow::NothingNewState::Dirty => {}
+                    crate::shadow::NothingNewState::Recheck => recheck.push(k),
                     crate::shadow::NothingNewState::CheckRanged { from, to, ranged } => {
                         if crate::watch::nothing_new_ranged_in(&j, from, to, ranged) {
                             #[cfg(feature = "diagnostics")]
@@ -9900,8 +9904,8 @@ impl Batch {
                             recheck.push(k);
                         }
                     }
-                    crate::shadow::NothingNewState::Check { from, to, first, ranged, pages, count } => {
-                        if crate::watch::nothing_new_in(&j, from, to, first, &pages[..count as usize], ranged) {
+                    crate::shadow::NothingNewState::CheckOne { from, to, first, copied } => {
+                        if crate::watch::nothing_new_one_in(&j, from, to, first, copied) {
                             #[cfg(feature = "diagnostics")]
                             {
                                 use crate::copystat::{C, add};
@@ -9915,8 +9919,10 @@ impl Batch {
             }
         } else {
             for k in 0..len {
-                if matches!(states[k], crate::shadow::NothingNewState::Clean) {
-                    keep[k] = false;
+                match states[k] {
+                    crate::shadow::NothingNewState::Clean => keep[k] = false,
+                    crate::shadow::NothingNewState::Recheck => recheck.push(k),
+                    _ => {}
                 }
             }
         }
@@ -9991,7 +9997,7 @@ impl Batch {
                         let st = shadow.nothing_new_prepare(*from, *to - *from);
                         if matches!(
                             st,
-                            crate::shadow::NothingNewState::Check { .. } | crate::shadow::NothingNewState::CheckRanged { .. }
+                            crate::shadow::NothingNewState::CheckOne { .. } | crate::shadow::NothingNewState::CheckRanged { .. }
                         ) {
                             need_journal = true;
                         }
@@ -10006,6 +10012,7 @@ impl Batch {
                             match states[k] {
                                 crate::shadow::NothingNewState::Clean => skipped += 1,
                                 crate::shadow::NothingNewState::Dirty => dirty_mask |= 1u64 << k,
+                                crate::shadow::NothingNewState::Recheck => recheck_mask |= 1u64 << k,
                                 crate::shadow::NothingNewState::CheckRanged { from, to, ranged } => {
                                     if crate::watch::nothing_new_ranged_in(&j, from, to, ranged) {
                                         #[cfg(feature = "diagnostics")]
@@ -10019,8 +10026,8 @@ impl Batch {
                                         recheck_mask |= 1u64 << k;
                                     }
                                 }
-                                crate::shadow::NothingNewState::Check { from, to, first, ranged, pages, count: n } => {
-                                    if crate::watch::nothing_new_in(&j, from, to, first, &pages[..n as usize], ranged) {
+                                crate::shadow::NothingNewState::CheckOne { from, to, first, copied } => {
+                                    if crate::watch::nothing_new_one_in(&j, from, to, first, copied) {
                                         #[cfg(feature = "diagnostics")]
                                         {
                                             use crate::copystat::{C, add};
@@ -10038,6 +10045,7 @@ impl Batch {
                         for k in 0..count {
                             match states[k] {
                                 crate::shadow::NothingNewState::Clean => skipped += 1,
+                                crate::shadow::NothingNewState::Recheck => recheck_mask |= 1u64 << k,
                                 _ => dirty_mask |= 1u64 << k,
                             }
                         }
