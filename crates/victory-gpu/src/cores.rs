@@ -85,7 +85,10 @@ fn helper_priority() -> Option<i32> {
 
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
-    if let Some(priority) = helper_priority() {
+    // Only boost frame-critical / helper threads (`from <= 2`), NOT bulk
+    // background translators (`from >= 3`, e.g. `VICTORY_THIN` list workers)
+    // so they never starve the title's simulation, streaming, or audio threads.
+    if from <= 2 && let Some(priority) = helper_priority() {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");

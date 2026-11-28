@@ -320,6 +320,12 @@ pub extern "system" fn XApuEnqueueCommand(
     S_OK
 }
 
+thread_local! {
+    /// Re-entrancy-safe scratch PCM buffer for Opus decoding (avoids a 46 KiB
+    /// zeroed heap allocation per audio packet on the title's mixer thread).
+    static OPUS_PCM: std::cell::Cell<Vec<f32>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
@@ -335,10 +341,15 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let needed = MAX_FRAMES * channels;
+    let mut pcm = OPUS_PCM.take();
+    if pcm.len() < needed {
+        pcm.resize(needed, 0.0);
+    }
+    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]) {
         Ok(n) => n,
         Err(_) => {
+            OPUS_PCM.set(pcm);
             result.error = BAD_PACKET;
             return;
         }
@@ -367,6 +378,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
             }
         }
     }
+    OPUS_PCM.set(pcm);
     result.frames = frames as u32;
     result.output_length = bytes as u32;
 }
