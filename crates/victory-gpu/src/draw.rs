@@ -1538,9 +1538,10 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
-        for &h in handles {
+        let mut views_buf: [(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>); 8] = [const { (None, None) }; 8];
+        let mut keys_buf: [TargetKey; 8] = Default::default();
+        let mut count = 0usize;
+        for &h in handles.iter().take(8) {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
                     handle = format_args!("{h:#x}"),
@@ -1559,16 +1560,18 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
-                    views.push((None, Some(desc)));
-                    keys.push((0, record.key()));
+                    views_buf[count] = (None, Some(desc));
+                    keys_buf[count] = (0, record.key());
+                    count += 1;
                 }
                 continue;
             };
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            views.push((Some(texture), record.desc()));
-            keys.push((texture.as_raw() as usize, record.key()));
+            views_buf[count] = (Some(texture), record.desc());
+            keys_buf[count] = (texture.as_raw() as usize, record.key());
+            count += 1;
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -1583,21 +1586,32 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        let keys = &keys_buf[..count];
+        let dsv_key = dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key()));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
-            && self.host_targets.as_ref() == Some(&now)
+            && self.host_targets.as_ref().is_some_and(|(k, d)| k.as_slice() == keys && *d == dsv_key)
         {
             return;
         }
-        self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
+        match &mut self.host_targets {
+            Some((k, d)) => {
+                k.clear();
+                k.extend_from_slice(keys);
+                *d = dsv_key;
+            }
+            None => self.host_targets = Some((keys.to_vec(), dsv_key)),
+        }
+        let mut rtvs_buf = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+        for (dst, (texture, desc)) in rtvs_buf[..count].iter_mut().zip(&views_buf[..count]) {
+            *dst = host.rtv(*texture, desc.as_ref());
+        }
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                count as u32,
+                (count > 0).then_some(rtvs_buf.as_ptr()),
                 false,
                 dsv.as_ref().map(std::ptr::from_ref),
             )
@@ -1990,18 +2004,21 @@ impl State {
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut nheaps = 0usize;
             if let Some(h) = view_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[nheaps] = Some(h);
+                nheaps += 1;
             }
             if let Some(h) = sampler_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[nheaps] = Some(h);
+                nheaps += 1;
             }
-            if !heaps.is_empty() {
+            if nheaps > 0 {
                 // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+                unsafe { l.SetDescriptorHeaps(&heaps[..nheaps]) };
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
@@ -4635,9 +4652,9 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words). Cache up to 64
-            // slots on the stack so neither `fresh_tables` hits nor misses re-read
-            // title descriptor memory.
-            let mut cached_words = [[0u32; 3]; 64];
+            // slots on the stack without zero-initializing unused tail entries.
+            let mut cached_words = [std::mem::MaybeUninit::<[u32; 3]>::uninit(); 64];
+            let cached_len = (n as usize).min(64);
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -4645,12 +4662,15 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
                     if (k as usize) < 64 {
-                        cached_words[k as usize] = w;
+                        cached_words[k as usize].write(w);
                     }
                     h.add(w);
                 }
                 (table, n, h.0)
             };
+            // SAFETY: elements `0..cached_len` were initialized in the loop above.
+            let cached_words: &[[u32; 3]] =
+                unsafe { std::slice::from_raw_parts(cached_words.as_ptr().cast::<[u32; 3]>(), cached_len) };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {

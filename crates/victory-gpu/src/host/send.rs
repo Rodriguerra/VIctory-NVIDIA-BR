@@ -184,6 +184,8 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    total_bytes: u64,
+    total_ranges: u64,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -198,17 +200,28 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
+    let mut total_long = 0usize;
+    let mut total_bytes = 0u64;
+    let mut total_ranges = 0u64;
+    let mut total_words = 0u64;
+    let mut total_move_bytes = 0u64;
     for (_, ranges) in dirty {
         let mut runs = Vec::new();
         let mut words = 0usize;
+        total_ranges += ranges.len() as u64;
         for &(a, b) in ranges {
+            let len = b - a;
+            total_bytes += len as u64;
             if short(&(a, b)) {
-                words += (b - a) / 4;
+                words += len / 4;
             } else {
-                runs.push((a, at, b - a));
-                at += ((b - a) as u64).next_multiple_of(16);
+                runs.push((a, at, len));
+                total_move_bytes += len as u64;
+                at += (len as u64).next_multiple_of(16);
             }
         }
+        total_long += runs.len();
+        total_words += words as u64;
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
@@ -216,25 +229,40 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         return None;
     }
     let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_long);
+    let mut work: Vec<(usize, &[(usize, usize)], usize, bool)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        if copy.pairs.1 == 0 {
+            continue;
+        }
+        let all_short = copy.runs.is_empty();
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
+        if ranges.len() <= RUNS_AT_A_TIME {
+            work.push((from, ranges, to, all_short));
+        } else {
+            for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+                let words: usize = if all_short {
+                    chunk.iter().map(|r| (r.1 - r.0) / 4).sum()
+                } else {
+                    chunk.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum()
+                };
+                if words > 0 {
+                    work.push((from, chunk, to, all_short));
+                    to += words * 8;
+                }
             }
         }
     }
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+        let (from, ranges, to, all_short) = work[i];
+        let mut to = to as *mut u64;
+        for &(a, b) in ranges {
+            if !all_short && !short(&(a, b)) {
+                continue;
+            }
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
@@ -242,22 +270,32 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                 // pair, a piece of work's behind the last one's.
                 unsafe {
                     let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
+                    to.write((offset as u32 as u64) | ((word as u64) << 32));
                     to = to.add(1);
                 }
             }
         }
     };
-    crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+    if !work.is_empty() {
+        crate::land::each_under(work.len(), &one);
+    }
+    STATS[0].fetch_add(total_move_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    STATS[2].fetch_add(total_words, Ordering::Relaxed);
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own {
+        memory,
+        copies,
+        total_bytes,
+        total_ranges,
+    })
 }
 
 impl Own {
+    pub(super) fn stats(&self) -> (u64, u64) {
+        (self.total_bytes, self.total_ranges)
+    }
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
     /// left readable by compute shaders.

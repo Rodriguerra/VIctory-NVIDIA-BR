@@ -5210,11 +5210,21 @@ impl Host {
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
                     }
                     let (mut total_bytes, mut total_ranges) = (0u64, 0u64);
-                    for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
-                            continue;
-                        };
-                        if own.is_none() {
+                    if let Some(own) = &own {
+                        let (bytes, ranges) = own.stats();
+                        total_bytes = bytes;
+                        total_ranges = ranges;
+                        #[cfg(feature = "diagnostics")]
+                        for (shadow, ranges) in &dirty {
+                            if shadow.card_sides().is_some() {
+                                traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
+                            }
+                        }
+                    } else {
+                        for (shadow, ranges) in &dirty {
+                            let Some((staging, before, _)) = shadow.card_sides() else {
+                                continue;
+                            };
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
@@ -5229,11 +5239,11 @@ impl Host {
                                     ));
                                 }
                             }
+                            total_bytes += ranges.iter().map(|&(a, b)| (b - a) as u64).sum::<u64>();
+                            total_ranges += ranges.len() as u64;
+                            #[cfg(feature = "diagnostics")]
+                            traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                         }
-                        total_bytes += ranges.iter().map(|&(a, b)| (b - a) as u64).sum::<u64>();
-                        total_ranges += ranges.len() as u64;
-                        #[cfg(feature = "diagnostics")]
-                        traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                     }
                     if total_ranges > 0 {
                         crate::shadow::CARD_STATS[0].fetch_add(total_bytes, Ordering::Relaxed);
@@ -9010,6 +9020,11 @@ struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    /// Flags observed during `copy_spans` (zero allocations): when neither
+    /// `Step::GpuWrite` nor `Step::Texture` appeared, `refresh_front` reuses
+    /// `self.spans` directly without walking the lists a second time.
+    has_gpu_write: bool,
+    has_texture: bool,
 }
 
 thread_local! {
@@ -9116,28 +9131,54 @@ struct ListFront {
 }
 
 fn list_front(steps: &[Step], textures: bool) -> ListFront {
+    let mut at: ByCopy<usize> = ByCopy::default();
+    let mut copies: Vec<(usize, usize, usize, bool)> = Vec::new();
     let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
-    let mut refreshed: ByCopy<()> = ByCopy::default();
-    let touches = steps.iter().filter_map(|step| match step {
-        Step::Refresh(shadow, from, len) => {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if refreshed.insert(key, ()).is_none() {
-                shadows.push((key, shadow.clone()));
+    let mut last = usize::MAX;
+    for step in steps {
+        match step {
+            Step::Refresh(shadow, from, len) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let (from, to) = (*from, *from + *len);
+                let i = if copies.get(last).is_some_and(|c| c.0 == key) {
+                    last
+                } else {
+                    *at.entry(key).or_insert_with(|| {
+                        shadows.push((key, shadow.clone()));
+                        copies.push((key, usize::MAX, 0, false));
+                        copies.len() - 1
+                    })
+                };
+                last = i;
+                let c = &mut copies[i];
+                if !c.3 {
+                    (c.1, c.2) = (c.1.min(from), c.2.max(to));
+                }
             }
-            Some(Touch::Refresh(key, *from, *from + *len))
+            Step::GpuWrite(shadow, ..) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let i = if copies.get(last).is_some_and(|c| c.0 == key) {
+                    last
+                } else {
+                    *at.entry(key).or_insert_with(|| {
+                        copies.push((key, usize::MAX, 0, false));
+                        copies.len() - 1
+                    })
+                };
+                last = i;
+                copies[i].3 = true;
+            }
+            Step::Texture(staging) if textures => {
+                staged.push(staging.clone());
+            }
+            _ => {}
         }
-        Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-        Step::Texture(staging) if textures => {
-            staged.push(staging.clone());
-            None
-        }
-        _ => None,
-    });
-    let copies = fold_touches(touches);
+    }
     ListFront { copies, shadows, textures: staged }
 }
 
+#[cfg(test)]
 fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize, bool)> {
     let mut at: ByCopy<usize> = ByCopy::default();
     let mut copies: Vec<(usize, usize, usize, bool)> = Vec::new();
@@ -9194,14 +9235,16 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
     spans
 }
 
-fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+fn join_fronts(fronts: Vec<ListFront>, parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    let joined = join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts);
     let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
+    shadows.reserve(joined.len());
     for front in fronts {
-        for (key, shadow) in &front.shadows {
-            shadows.entry(*key).or_insert_with(|| shadow.clone());
+        for (key, shadow) in front.shadows {
+            shadows.entry(key).or_insert(shadow);
         }
     }
-    join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts)
+    joined
         .into_iter()
         .filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to)))
         .collect()
@@ -9414,6 +9457,8 @@ impl Batch {
         self.spans_at.clear();
         self.ranges.clear();
         self.touches.clear();
+        self.has_gpu_write = false;
+        self.has_texture = false;
         SPARE_BATCH.set(Some(self));
     }
 
@@ -9426,30 +9471,36 @@ impl Batch {
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
+        self.has_gpu_write = false;
+        self.has_texture = false;
         // (Most come several times on end.)
         let mut last = (0, 0);
         for list in runs {
             for step in &list.deferred().copies {
-                let Step::Refresh(shadow, address, len) = step else {
-                    continue;
-                };
-                let (from, to) = (*address, *address + *len);
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let at = if last.0 == key && key != 0 {
-                    last.1
-                } else {
-                    match self.spans_at.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(at) => *at.get(),
-                        std::collections::hash_map::Entry::Vacant(place) => {
-                            place.insert(self.spans.len());
-                            self.spans.push((shadow.clone(), from, to));
-                            self.spans.len() - 1
-                        }
+                match step {
+                    Step::Refresh(shadow, address, len) => {
+                        let (from, to) = (*address, *address + *len);
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let at = if last.0 == key && key != 0 {
+                            last.1
+                        } else {
+                            match self.spans_at.entry(key) {
+                                std::collections::hash_map::Entry::Occupied(at) => *at.get(),
+                                std::collections::hash_map::Entry::Vacant(place) => {
+                                    place.insert(self.spans.len());
+                                    self.spans.push((shadow.clone(), from, to));
+                                    self.spans.len() - 1
+                                }
+                            }
+                        };
+                        last = (key, at);
+                        let span = &mut self.spans[at];
+                        (span.1, span.2) = (span.1.min(from), span.2.max(to));
                     }
-                };
-                last = (key, at);
-                let span = &mut self.spans[at];
-                (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                    Step::GpuWrite(..) => self.has_gpu_write = true,
+                    Step::Texture(..) => self.has_texture = true,
+                    _ => {}
+                }
             }
         }
     }
@@ -9546,74 +9597,83 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
-        // Parallel per-list folding when a submission has many steps (`VICTORY_WIDE_PLAN`).
+        // Fast path: when `copy_spans` already walked the submission and saw no
+        // `Step::GpuWrite` and no `Step::Texture` (or `wide_textures()` is off),
+        // `self.spans` is identical to `front_spans` — reuse directly with zero
+        // second walk, zero extra HashMaps, and zero Arc clones.
         let mut due = Vec::new();
-        let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = if wide_plan() && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
-            #[derive(Clone, Copy)]
-            struct Lists(*const *const HostList, usize);
-            // SAFETY: the lists outlive the `wide_each` call, which waits for every job.
-            unsafe impl Send for Lists {}
-            unsafe impl Sync for Lists {}
-            let lists: Vec<*const HostList> = runs.iter().map(|&list| std::ptr::from_ref(list)).collect();
-            let at = Lists(lists.as_ptr(), lists.len());
-            let fronts: std::sync::Arc<Vec<std::sync::Mutex<Option<ListFront>>>> =
-                std::sync::Arc::new((0..runs.len()).map(|_| std::sync::Mutex::new(None)).collect());
-            let out = fronts.clone();
-            let textures = wide_textures();
-            crate::shadow::wide_each(runs.len(), move |n| {
-                let at = at;
-                // SAFETY: as above; a list's deferred steps are behind its lock.
-                let list = unsafe { &**at.0.add(n) };
-                debug_assert!(n < at.1);
-                let front = list_front(&list.deferred().copies, textures);
-                *out[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
-            });
-            drop(lists);
-            let fronts: Vec<ListFront> = fronts
-                .iter()
-                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default())
-                .collect();
-            for front in &fronts {
-                for staging in &front.textures {
-                    if self.texture_due(staging) {
-                        due.push(staging.clone());
-                    }
-                }
-            }
-            join_fronts(&fronts, parts)
-        } else {
-            // The copies refreshed, by address: as the submission's one asking
-            // found them, or found here.
-            if self.spans.is_empty() {
-                self.copy_spans(runs);
-            }
-            self.touches.clear();
-            for (n, list) in runs.iter().enumerate() {
-                if parts.contains(&n) {
-                    self.touches.push(Touch::Part);
-                }
-                for step in &list.deferred().copies {
-                    match step {
-                        Step::Refresh(shadow, at, len) => {
-                            self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
-                        }
-                        Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                        Step::Texture(staging) if wide_textures() => {
-                            if self.texture_due(staging) {
-                                due.push(staging.clone());
+        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> =
+            if !self.spans.is_empty() && !self.has_gpu_write && (!self.has_texture || !wide_textures()) {
+                self.spans_at.clear();
+                std::mem::take(&mut self.spans)
+            } else {
+                let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+                if wide_plan() && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
+                    #[derive(Clone, Copy)]
+                    struct Lists(*const *const HostList, usize);
+                    // SAFETY: the lists outlive the `wide_each` call, which waits for every job.
+                    unsafe impl Send for Lists {}
+                    unsafe impl Sync for Lists {}
+                    let lists: Vec<*const HostList> = runs.iter().map(|&list| std::ptr::from_ref(list)).collect();
+                    let at = Lists(lists.as_ptr(), lists.len());
+                    let fronts: std::sync::Arc<Vec<std::sync::Mutex<Option<ListFront>>>> =
+                        std::sync::Arc::new((0..runs.len()).map(|_| std::sync::Mutex::new(None)).collect());
+                    let out = fronts.clone();
+                    let textures = wide_textures();
+                    crate::shadow::wide_each(runs.len(), move |n| {
+                        let at = at;
+                        // SAFETY: as above; a list's deferred steps are behind its lock.
+                        let list = unsafe { &**at.0.add(n) };
+                        debug_assert!(n < at.1);
+                        let front = list_front(&list.deferred().copies, textures);
+                        *out[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
+                    });
+                    drop(lists);
+                    let mut fronts: Vec<ListFront> = fronts
+                        .iter()
+                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default())
+                        .collect();
+                    for front in &mut fronts {
+                        for staging in front.textures.drain(..) {
+                            if self.texture_due(&staging) {
+                                due.push(staging);
                             }
                         }
-                        _ => {}
                     }
+                    join_fronts(fronts, parts)
+                } else {
+                    // The copies refreshed, by address: as the submission's one asking
+                    // found them, or found here.
+                    if self.spans.is_empty() {
+                        self.copy_spans(runs);
+                    }
+                    self.touches.clear();
+                    for (n, list) in runs.iter().enumerate() {
+                        if parts.contains(&n) {
+                            self.touches.push(Touch::Part);
+                        }
+                        for step in &list.deferred().copies {
+                            match step {
+                                Step::Refresh(shadow, at, len) => {
+                                    self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                                }
+                                Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                                Step::Texture(staging) if wide_textures() => {
+                                    if self.texture_due(staging) {
+                                        due.push(staging.clone());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let found = front_spans(self.touches.drain(..));
+                    found
+                        .into_iter()
+                        .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
+                        .collect()
                 }
-            }
-            let found = front_spans(self.touches.drain(..));
-            found
-                .into_iter()
-                .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
-                .collect()
-        };
+            };
         self.front = true;
         self.ahead.reserve(spans.len());
         for (shadow, from, to) in &spans {

@@ -89,8 +89,22 @@ impl Journal {
 /// the asking it took the page at): the parts to take again, a bit for each
 /// 4 KiB, in the same order.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(pages.len());
+    parts_written_into(pages, &mut out);
+    out
+}
+
+/// [`parts_written`] reusing caller-provided storage.
+pub(crate) fn parts_written_into(pages: &[(usize, u64)], out: &mut Vec<u16>) {
+    out.clear();
+    if pages.is_empty() {
+        return;
+    }
     let j = journal();
-    pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
+    out.reserve(pages.len());
+    for &(page, taken) in pages {
+        out.push(j.parts_since(page, taken));
+    }
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
@@ -307,6 +321,13 @@ thread_local! {
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    let mut pages = Vec::new();
+    kernel_written_into(first, last, &mut pages).then_some(pages)
+}
+
+/// Appends the pages of `[first, last)` the kernel says were written into `out`;
+/// returns `false` if the range is not write-watched memory of one reservation.
+fn kernel_written_into(first: usize, last: usize, out: &mut Vec<(usize, u16)>) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -335,7 +356,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(11, started.elapsed().as_nanos() as u64);
         }
         if failed {
-            return None;
+            return false;
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -347,15 +368,19 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(0, 1);
             tally(1, ((last - first) * (PAGE >> 10)) as u64);
         }
-        let mut pages: Vec<(usize, u16)> = Vec::new();
+        let base_len = out.len();
         for &at in &found[..count] {
             let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
-            match pages.last_mut() {
-                Some((last, parts)) if *last == page => *parts |= part,
-                _ => pages.push((page, part)),
+            if out.len() > base_len
+                && let Some((last_page, parts)) = out.last_mut()
+                && *last_page == page
+            {
+                *parts |= part;
+            } else {
+                out.push((page, part));
             }
         }
-        Some(pages)
+        true
     })
 }
 
@@ -606,19 +631,28 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
+    thread_local! {
+        static SCRATCH: std::cell::Cell<(Vec<(usize, usize)>, Vec<(usize, u16)>)> =
+            const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+    }
+    let (mut pieces, mut written) = SCRATCH.take();
+    pieces.clear();
+    written.clear();
     // Filter published ranges once, sort and deduplicate so neither
     // `published()` nor rejected single-range `GetWriteWatch` calls repeat.
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
+    pieces.extend(
+        ranges
+            .iter()
+            .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+            .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE))),
+    );
     if pieces.is_empty() {
+        SCRATCH.set((pieces, written));
         return;
     }
     merge_ahead(&mut pieces);
     let _all = Asking::hold_all();
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let mut asked = Vec::with_capacity(pieces.len().min(64));
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -640,11 +674,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // Ask remaining uncovered unique pieces (singletons or pieces split out
     // of a failed run); what is not write-watched stays with `writes`.
     let mut added = false;
-    for &(first, last) in &pieces {
-        if !ahead_contains(&asked, first, last)
-            && let Some(pages) = kernel_written(first, last)
-        {
-            written.extend(pages);
+    for &(first, last) in pieces.iter() {
+        if !ahead_contains(&asked, first, last) && kernel_written_into(first, last, &mut written) {
             asked.push((first, last));
             added = true;
         }
@@ -656,13 +687,15 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let mut j = journal_mut();
     let now = next_asking();
     j.ahead_asked = now;
-    for (page, parts) in written {
+    for &(page, parts) in written.iter() {
         j.note(page, parts, now);
     }
     let kept = !asked.is_empty();
     j.kept = kept;
     KEPT.store(kept, std::sync::atomic::Ordering::Release);
     j.ahead = asked;
+    drop(j);
+    SCRATCH.set((pieces, written));
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -721,8 +754,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if let Some(pages) = kernel_written(first, last) {
-        written.extend(pages);
+    if kernel_written_into(first, last, written) {
         asked.push((first, last));
         return;
     }
@@ -749,6 +781,15 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut out = Vec::new();
+    let now = writes_into(start, end, guarded, &mut out)?;
+    Some((now, out))
+}
+
+/// [`writes`] filling caller-owned `out` to avoid per-buffer heap allocations
+/// on the refresh hot path.
+pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    out.clear();
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -756,23 +797,24 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> {
+    let fill = |j: &Journal, out: &mut Vec<(usize, u64)>| {
         if last - first <= 4 {
-            let mut out = Vec::with_capacity(last - first);
             for p in first..last {
                 if let Some(&w) = j.written_fast.get(&p) {
                     out.push((p, w));
                 }
             }
-            out
         } else {
-            j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
         }
     };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
+    {
+        let j = journal();
+        if ahead_contains(&j.ahead, first, last) {
+            fill(&j, out);
+            return Some(j.ahead_asked);
+        }
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
@@ -782,13 +824,18 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        fill(&j, out);
+        return Some(next_asking());
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
+    {
+        let j = journal();
+        if ahead_contains(&j.ahead, first, last) {
+            fill(&j, out);
+            return Some(j.ahead_asked);
+        }
     }
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
@@ -820,15 +867,17 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        fill(&j, out);
+        return Some(next_asking());
     }
-    let answer = {
+    let now = {
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
-        (now, of(&j))
+        fill(&j, out);
+        now
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
@@ -836,7 +885,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     if guards_asked && light() {
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
-    Some(answer)
+    Some(now)
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
