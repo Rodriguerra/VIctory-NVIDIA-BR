@@ -29,12 +29,17 @@ use crate::watch::PAGE;
 pub(crate) enum NothingNewState {
     Clean,
     Dirty,
+    CheckRanged {
+        from: usize,
+        to: usize,
+        ranged: u64,
+    },
     Check {
         from: usize,
         to: usize,
         first: usize,
         ranged: u64,
-        pages: [u64; 8],
+        pages: [u64; 16],
         count: u8,
     },
 }
@@ -4274,14 +4279,21 @@ impl Shadow {
         let first = from / PAGE;
         let last = to.div_ceil(PAGE);
         let count = last - first;
-        if count > 8 {
+        if count > 16 {
+            let ranged = {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                Self::ranged_in(&copied.1, from, to)
+            };
+            if ranged > 0 {
+                return NothingNewState::CheckRanged { from, to, ranged };
+            }
             return if self.nothing_new(address, len) {
                 NothingNewState::Clean
             } else {
                 NothingNewState::Dirty
             };
         }
-        let mut pages = [0u64; 8];
+        let mut pages = [0u64; 16];
         let ranged = {
             let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             let Some(taken) = first.checked_sub(base).and_then(|off| copied.0.get(off..last - base)) else {

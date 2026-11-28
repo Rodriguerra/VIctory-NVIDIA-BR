@@ -10,8 +10,12 @@
 //! write is ever overwritten by a rehash before reaching title memory.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<super::AddressHash>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<super::AddressHash>>;
 
 /// `VICTORY_CARD_COMPARE_HOT_SPAN` (90, about three frames): for how many
 /// submissions after a compare found a piece changed the piece is compared
@@ -63,26 +67,27 @@ pub(super) mod lean_stat {
 
 /// What [`every`] goes by: for each declared range the submission whose
 /// compare last read all of it, for each copy the pieces found changed and
-/// when, and the ranges a compare left pieces of since their last whole read.
+/// when (in a `BTreeMap` so `plan` visits only `[first, first + pieces)`),
+/// and the ranges a compare left pieces of since their last whole read.
 #[derive(Default)]
 pub(super) struct Lean {
-    whole: HashMap<(u64, u32, u32), u64>,
-    changed: HashMap<u64, HashMap<u32, u64>>,
-    cold: HashMap<u64, HashMap<(u32, u32), Cold>>,
+    whole: FastMap<(u64, u32, u32), u64>,
+    changed: FastMap<u64, BTreeMap<u32, u64>>,
+    cold: FastMap<u64, FastMap<(u32, u32), Cold>>,
     plans: u64,
 }
 
 struct Cold {
     from: u32,
     to: u32,
-    read: HashSet<u32>,
+    read: FastSet<u32>,
 }
 
 impl Lean {
     /// What submission `number`'s compare reads of the declared range
     /// (`copy`, from piece `first`, `pieces` of them, offsets `bytes` of the
-    /// copy): `None` for all of it, else each piece's yes or no. Called
-    /// after [`Lean::ahead`] for the same submission's sends.
+    /// copy): `None` for all of it, else contiguous hot piece runs `(rel_start, count)`.
+    /// Called after [`Lean::ahead`] for the same submission's sends.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan(
         &mut self,
@@ -93,7 +98,7 @@ impl Lean {
         first: u32,
         pieces: u32,
         bytes: (u32, u32),
-    ) -> Option<Vec<bool>> {
+    ) -> Option<Vec<(u32, u32)>> {
         self.plans += 1;
         if self.plans.is_multiple_of(1024) {
             self.prune(number, every);
@@ -108,12 +113,17 @@ impl Lean {
             LEAN_STATS[0].fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let mut chosen = vec![false; pieces as usize];
+        let mut runs: Vec<(u32, u32)> = Vec::new();
         let mut hot = 0u64;
         if let Some(changed) = self.changed.get(&copy) {
-            for (&p, &n) in changed {
-                if n + span >= number && p >= first && p - first < pieces {
-                    chosen[(p - first) as usize] = true;
+            let end = first.saturating_add(pieces);
+            for (&p, &n) in changed.range(first..end) {
+                if n + span >= number {
+                    let rel = p - first;
+                    match runs.last_mut() {
+                        Some(last) if last.0 + last.1 == rel => last.1 += 1,
+                        _ => runs.push((rel, 1)),
+                    }
                     hot += 1;
                 }
             }
@@ -122,7 +132,7 @@ impl Lean {
             let cold = self.cold.entry(copy).or_default();
             let c = cold
                 .entry((first, pieces))
-                .or_insert_with(|| Cold { from: bytes.0, to: bytes.1, read: HashSet::new() });
+                .or_insert_with(|| Cold { from: bytes.0, to: bytes.1, read: FastSet::default() });
             (c.from, c.to) = bytes;
             c.read.clear();
         } else {
@@ -131,7 +141,7 @@ impl Lean {
         LEAN_STATS[1].fetch_add(1, Ordering::Relaxed);
         LEAN_STATS[2].fetch_add(hot, Ordering::Relaxed);
         LEAN_STATS[3].fetch_add(u64::from(pieces) - hot, Ordering::Relaxed);
-        Some(chosen)
+        Some(runs)
     }
 
     fn settled(&mut self, copy: u64, first: u32, pieces: u32) {
@@ -223,9 +233,8 @@ mod tests {
         // Piece 2 was found changed.
         lean.found(1, 2, 1);
         // Submission 2: only piece 2 is hot; pieces 0..10 are left in part (cold).
-        let chosen = lean.plan(2, 30, 90, 1, 0, 10, (0, 10 * 65536)).expect("partial");
-        assert!(chosen[2]);
-        assert!(!chosen[5]);
+        let runs = lean.plan(2, 30, 90, 1, 0, 10, (0, 10 * 65536)).expect("partial");
+        assert_eq!(runs, vec![(2, 1)]);
         // Submission 3 sends title bytes to piece 5: `ahead` must flag piece 5 once.
         let pre = lean.ahead(1, Some(&[(5, 6)]));
         assert_eq!(pre, vec![(5, 0, 10 * 65536)]);

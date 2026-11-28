@@ -58,6 +58,9 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        if now > self.latest_write {
+            self.latest_write = now;
+        }
         let before = self.written.insert(page, now).unwrap_or(0);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
@@ -134,6 +137,9 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// Highest asking number ever noted into `written` (0: none yet).
+    /// Allows O(1) skip of `written` BTreeMap lookups when `copied >= latest_write`.
+    latest_write: u64,
 }
 
 /// Read by many threads at once (a submission's refreshes run on several),
@@ -148,6 +154,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    latest_write: 0,
 });
 
 /// Mirror of `Journal::kept` so hot callers (`ask_ahead`, `ask_ahead_done`,
@@ -604,8 +611,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if pieces.is_empty() {
         return;
     }
-    pieces.sort_unstable();
-    pieces.dedup();
+    merge_ahead(&mut pieces);
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut i = 0;
@@ -857,10 +863,42 @@ pub(crate) fn nothing_new_in(
     if !known && !ahead_contains(&j.ahead, first, last) {
         return false;
     }
+    if ranged > 0 && ranged >= j.latest_write {
+        return true;
+    }
     if last == first + 1 {
-        return j.written.get(&first).is_none_or(|&write| write <= taken[0].max(ranged));
+        let bound = taken[0].max(ranged);
+        if bound >= j.latest_write {
+            return true;
+        }
+        return j.written.get(&first).is_none_or(|&write| write <= bound);
     }
     j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+}
+
+/// Ranged-only fast check under an already-held [`JournalGuard`] for buffers
+/// larger than the inline page array when `ranged > 0`.
+pub(crate) fn nothing_new_ranged_in(guard: &JournalGuard, start: usize, end: usize, ranged: u64) -> bool {
+    if ranged == 0 {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+    }
+    let j = &guard.0;
+    if !known && !ahead_contains(&j.ahead, first, last) {
+        return false;
+    }
+    if ranged >= j.latest_write {
+        return true;
+    }
+    if last == first + 1 {
+        return j.written.get(&first).is_none_or(|&write| write <= ranged);
+    }
+    j.written.range(first..last).all(|(_, &write)| write <= ranged)
 }
 
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
@@ -3351,6 +3389,7 @@ mod parts_tests {
             ahead: Vec::new(),
             ahead_asked: 0,
             kept: false,
+            latest_write: 0,
         };
         assert_eq!(j.parts_since(7, 0), WHOLE);
         assert_eq!(j.note(7, WHOLE, 3), 0);

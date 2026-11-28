@@ -4251,24 +4251,19 @@ fn lean_on() -> bool {
 /// where those are held, and by the thread that reads what compares found.
 static LEAN: Mutex<Option<heat::Lean>> = Mutex::new(None);
 
-/// The contiguous runs of `chosen` pieces in `span` as `CardSpan`s.
-fn chosen_parts(shadow: &crate::shadow::Shadow, span: &crate::shadow::CardSpan, chosen: &[bool]) -> Vec<crate::shadow::CardSpan> {
-    let mut parts = Vec::new();
-    let mut i = 0u32;
-    while i < span.pieces {
-        if !chosen.get(i as usize).copied().unwrap_or(true) {
-            i += 1;
+/// The contiguous runs of chosen pieces `(rel_start, count)` in `span` as `CardSpan`s.
+fn chosen_parts(shadow: &crate::shadow::Shadow, span: &crate::shadow::CardSpan, runs: &[(u32, u32)]) -> Vec<crate::shadow::CardSpan> {
+    let mut parts = Vec::with_capacity(runs.len());
+    for &(from, count) in runs {
+        if count == 0 || from >= span.pieces {
             continue;
         }
-        let from = i;
-        while i < span.pieces && chosen.get(i as usize).copied().unwrap_or(true) {
-            i += 1;
-        }
+        let end = (from + count).min(span.pieces);
         parts.push(crate::shadow::CardSpan {
             from: shadow.card_piece(span, from).0 as u32,
-            to: shadow.card_piece(span, i - 1).1 as u32,
+            to: shadow.card_piece(span, end - 1).1 as u32,
             first: span.first + from,
-            pieces: i - from,
+            pieces: end - from,
             skew: span.skew,
         });
     }
@@ -4917,69 +4912,72 @@ impl Host {
             }
         }
         let mut ahead: Vec<CardRange> = Vec::new();
-        if lean_on() && heat::ahead_on() && !dirty.is_empty() {
+        let mut chosen: Vec<Option<Vec<(u32, u32)>>> = vec![None; cards.len()];
+        let do_ahead = lean_on() && heat::ahead_on() && !dirty.is_empty();
+        let every_plan = if flown { lean_on().then(heat::every).flatten() } else { None };
+        if do_ahead || every_plan.is_some() {
             let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
             let lean = lean.get_or_insert_with(Default::default);
-            for (shadow, ranges) in &dirty {
-                if !shadow.card_has_before() {
-                    continue;
-                }
-                let runs: Option<Vec<(u32, u32)>> = (!whole.iter().any(|s| Arc::ptr_eq(s, shadow))).then(|| {
-                    ranges
-                        .iter()
-                        .map(|&(a, b)| {
-                            let run = shadow.card_run(a, b);
-                            (run.first, run.first + run.pieces)
-                        })
-                        .collect()
-                });
-                let mut spans: Vec<crate::shadow::CardSpan> = Vec::new();
-                for (piece, from, to) in lean.ahead(shadow.id(), runs.as_deref()) {
-                    let range = shadow.card_run(from as usize, to as usize);
-                    if piece < range.first || piece - range.first >= range.pieces {
+            if do_ahead {
+                for (shadow, ranges) in &dirty {
+                    if !shadow.card_has_before() {
                         continue;
                     }
-                    let (lo, hi) = shadow.card_piece(&range, piece - range.first);
-                    if lo >= hi {
-                        continue;
-                    }
-                    match spans.last_mut() {
-                        Some(last) if last.first + last.pieces == piece && last.to as usize == lo => {
-                            last.pieces += 1;
-                            last.to = hi as u32;
-                        }
-                        _ => spans.push(shadow.card_run(lo, hi)),
-                    }
-                }
-                for span in spans {
-                    let room = u64::from(work.taken + span.pieces) * 4 <= work.differs.2;
-                    let at = work.taken;
-                    if room {
-                        work.taken += span.pieces;
-                    } else {
-                        heat::LEAN_STATS[heat::lean_stat::AHEAD_UNCOMPARED].fetch_add(u64::from(span.pieces), Ordering::Relaxed);
-                    }
-                    let base = shadow.span().0 as usize;
-                    ahead.push(CardRange {
-                        shadow: shadow.clone(),
-                        declared: (base + span.from as usize, base + span.to as usize),
-                        span,
-                        at,
-                        compared: room,
-                        picked: false,
-                        ahead: true,
+                    let runs: Option<Vec<(u32, u32)>> = (!whole.iter().any(|s| Arc::ptr_eq(s, shadow))).then(|| {
+                        ranges
+                            .iter()
+                            .map(|&(a, b)| {
+                                let run = shadow.card_run(a, b);
+                                (run.first, run.first + run.pieces)
+                            })
+                            .collect()
                     });
+                    let mut spans: Vec<crate::shadow::CardSpan> = Vec::new();
+                    for (piece, from, to) in lean.ahead(shadow.id(), runs.as_deref()) {
+                        let range = shadow.card_run(from as usize, to as usize);
+                        if piece < range.first || piece - range.first >= range.pieces {
+                            continue;
+                        }
+                        let (lo, hi) = shadow.card_piece(&range, piece - range.first);
+                        if lo >= hi {
+                            continue;
+                        }
+                        match spans.last_mut() {
+                            Some(last) if last.first + last.pieces == piece && last.to as usize == lo => {
+                                last.pieces += 1;
+                                last.to = hi as u32;
+                            }
+                            _ => spans.push(shadow.card_run(lo, hi)),
+                        }
+                    }
+                    for span in spans {
+                        let room = u64::from(work.taken + span.pieces) * 4 <= work.differs.2;
+                        let at = work.taken;
+                        if room {
+                            work.taken += span.pieces;
+                        } else {
+                            heat::LEAN_STATS[heat::lean_stat::AHEAD_UNCOMPARED].fetch_add(u64::from(span.pieces), Ordering::Relaxed);
+                        }
+                        let base = shadow.span().0 as usize;
+                        ahead.push(CardRange {
+                            shadow: shadow.clone(),
+                            declared: (base + span.from as usize, base + span.to as usize),
+                            span,
+                            at,
+                            compared: room,
+                            picked: false,
+                            ahead: true,
+                        });
+                    }
                 }
             }
-        }
-        let mut chosen: Vec<Option<Vec<bool>>> = vec![None; cards.len()];
-        if flown && let Some(every) = lean_on().then(heat::every).flatten() {
-            let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
-            let lean = lean.get_or_insert_with(Default::default);
-            for (i, (shadow, _, span, twin)) in cards.iter().enumerate() {
-                if *twin {
-                    chosen[i] =
-                        lean.plan(number, every, heat::hot_span(), shadow.id(), span.first, span.pieces, (span.from, span.to));
+            if let Some(every) = every_plan {
+                let hot_span = heat::hot_span();
+                for (i, (shadow, _, span, twin)) in cards.iter().enumerate() {
+                    if *twin {
+                        chosen[i] =
+                            lean.plan(number, every, hot_span, shadow.id(), span.first, span.pieces, (span.from, span.to));
+                    }
                 }
             }
         }
@@ -9427,7 +9425,7 @@ impl Batch {
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let due_len = due.len();
-        crate::shadow::wide_each_chunked(spans.len() + due_len, due_len, 32, move |range| {
+        crate::shadow::wide_each_chunked(spans.len() + due_len, due_len, 64, move |range| {
             // Texture items come before spans (range.start < due_len, single-item).
             if range.start < due_len {
                 for idx in range {
@@ -9451,28 +9449,45 @@ impl Batch {
                 }
                 return;
             }
-            // Chunked nothing_new: extract copied timestamps without holding
-            // JOURNAL, then evaluate all Check items under ONE JOURNAL read lock.
+            // Chunked nothing_new (64 per chunk): extract copied timestamps without
+            // holding JOURNAL, then evaluate all Check/CheckRanged under ONE JOURNAL read lock.
             let base_i = range.start - due_len;
             let count = range.end - range.start;
-            let mut states = [crate::shadow::NothingNewState::Dirty; 32];
+            let mut states = [crate::shadow::NothingNewState::Dirty; 64];
             let mut need_journal = false;
             for k in 0..count {
                 let (shadow, from, to) = &spans[base_i + k];
                 let st = shadow.nothing_new_prepare(*from, *to - *from);
-                if matches!(st, crate::shadow::NothingNewState::Check { .. }) {
+                if matches!(
+                    st,
+                    crate::shadow::NothingNewState::Check { .. } | crate::shadow::NothingNewState::CheckRanged { .. }
+                ) {
                     need_journal = true;
                 }
                 states[k] = st;
             }
-            let mut dirty_mask = 0u32;
+            let mut dirty_mask = 0u64;
+            let mut recheck_mask = 0u64;
             let mut skipped = 0u64;
             if need_journal {
                 let j = crate::watch::journal_read();
                 for k in 0..count {
                     match states[k] {
                         crate::shadow::NothingNewState::Clean => skipped += 1,
-                        crate::shadow::NothingNewState::Dirty => dirty_mask |= 1u32 << k,
+                        crate::shadow::NothingNewState::Dirty => dirty_mask |= 1u64 << k,
+                        crate::shadow::NothingNewState::CheckRanged { from, to, ranged } => {
+                            if crate::watch::nothing_new_ranged_in(&j, from, to, ranged) {
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    use crate::copystat::{C, add};
+                                    add(C::Checked, (to - from) as u64);
+                                    add(C::Unchanged, (to - from) as u64);
+                                }
+                                skipped += 1;
+                            } else {
+                                recheck_mask |= 1u64 << k;
+                            }
+                        }
                         crate::shadow::NothingNewState::Check { from, to, first, ranged, pages, count: n } => {
                             if crate::watch::nothing_new_in(&j, from, to, first, &pages[..n as usize], ranged) {
                                 #[cfg(feature = "diagnostics")]
@@ -9483,7 +9498,7 @@ impl Batch {
                                 }
                                 skipped += 1;
                             } else {
-                                dirty_mask |= 1u32 << k;
+                                dirty_mask |= 1u64 << k;
                             }
                         }
                     }
@@ -9492,8 +9507,18 @@ impl Batch {
                 for k in 0..count {
                     match states[k] {
                         crate::shadow::NothingNewState::Clean => skipped += 1,
-                        _ => dirty_mask |= 1u32 << k,
+                        _ => dirty_mask |= 1u64 << k,
                     }
+                }
+            }
+            while recheck_mask != 0 {
+                let k = recheck_mask.trailing_zeros() as usize;
+                recheck_mask &= recheck_mask - 1;
+                let (shadow, from, to) = &spans[base_i + k];
+                if shadow.nothing_new(*from, *to - *from) {
+                    skipped += 1;
+                } else {
+                    dirty_mask |= 1u64 << k;
                 }
             }
             if skipped > 0 {
@@ -9630,18 +9655,35 @@ impl Batch {
         let mut need_journal = false;
         for (k, (shadow, from, to)) in items.iter().enumerate() {
             let st = shadow.nothing_new_prepare(*from, *to - *from);
-            if matches!(st, crate::shadow::NothingNewState::Check { .. }) {
+            if matches!(
+                st,
+                crate::shadow::NothingNewState::Check { .. } | crate::shadow::NothingNewState::CheckRanged { .. }
+            ) {
                 need_journal = true;
             }
             states[k] = st;
         }
         let mut keep = [true; 256];
+        let mut recheck = Vec::new();
         if need_journal {
             let j = crate::watch::journal_read();
             for k in 0..len {
                 match states[k] {
                     crate::shadow::NothingNewState::Clean => keep[k] = false,
                     crate::shadow::NothingNewState::Dirty => {}
+                    crate::shadow::NothingNewState::CheckRanged { from, to, ranged } => {
+                        if crate::watch::nothing_new_ranged_in(&j, from, to, ranged) {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                use crate::copystat::{C, add};
+                                add(C::Checked, (to - from) as u64);
+                                add(C::Unchanged, (to - from) as u64);
+                            }
+                            keep[k] = false;
+                        } else {
+                            recheck.push(k);
+                        }
+                    }
                     crate::shadow::NothingNewState::Check { from, to, first, ranged, pages, count } => {
                         if crate::watch::nothing_new_in(&j, from, to, first, &pages[..count as usize], ranged) {
                             #[cfg(feature = "diagnostics")]
@@ -9660,6 +9702,12 @@ impl Batch {
                 if matches!(states[k], crate::shadow::NothingNewState::Clean) {
                     keep[k] = false;
                 }
+            }
+        }
+        for k in recheck {
+            let (shadow, from, to) = &items[k];
+            if shadow.nothing_new(*from, *to - *from) {
+                keep[k] = false;
             }
         }
         let mut idx = 0usize;
@@ -9710,7 +9758,7 @@ impl Batch {
                 // per-item atomic contention on FLUSHES[2] and wide()'s cursor.
                 let refreshes = std::mem::take(&mut self.refreshes);
                 let many = refreshes.len() > FEW;
-                crate::shadow::wide_each_chunked(refreshes.len(), 0, 32, move |range| {
+                crate::shadow::wide_each_chunked(refreshes.len(), 0, 64, move |range| {
                     if !many {
                         for i in range {
                             let (shadow, from, to) = &refreshes[i];
@@ -9720,24 +9768,41 @@ impl Batch {
                     }
                     let base_i = range.start;
                     let count = range.end - range.start;
-                    let mut states = [crate::shadow::NothingNewState::Dirty; 32];
+                    let mut states = [crate::shadow::NothingNewState::Dirty; 64];
                     let mut need_journal = false;
                     for k in 0..count {
                         let (shadow, from, to) = &refreshes[base_i + k];
                         let st = shadow.nothing_new_prepare(*from, *to - *from);
-                        if matches!(st, crate::shadow::NothingNewState::Check { .. }) {
+                        if matches!(
+                            st,
+                            crate::shadow::NothingNewState::Check { .. } | crate::shadow::NothingNewState::CheckRanged { .. }
+                        ) {
                             need_journal = true;
                         }
                         states[k] = st;
                     }
-                    let mut dirty_mask = 0u32;
+                    let mut dirty_mask = 0u64;
+                    let mut recheck_mask = 0u64;
                     let mut skipped = 0u64;
                     if need_journal {
                         let j = crate::watch::journal_read();
                         for k in 0..count {
                             match states[k] {
                                 crate::shadow::NothingNewState::Clean => skipped += 1,
-                                crate::shadow::NothingNewState::Dirty => dirty_mask |= 1u32 << k,
+                                crate::shadow::NothingNewState::Dirty => dirty_mask |= 1u64 << k,
+                                crate::shadow::NothingNewState::CheckRanged { from, to, ranged } => {
+                                    if crate::watch::nothing_new_ranged_in(&j, from, to, ranged) {
+                                        #[cfg(feature = "diagnostics")]
+                                        {
+                                            use crate::copystat::{C, add};
+                                            add(C::Checked, (to - from) as u64);
+                                            add(C::Unchanged, (to - from) as u64);
+                                        }
+                                        skipped += 1;
+                                    } else {
+                                        recheck_mask |= 1u64 << k;
+                                    }
+                                }
                                 crate::shadow::NothingNewState::Check { from, to, first, ranged, pages, count: n } => {
                                     if crate::watch::nothing_new_in(&j, from, to, first, &pages[..n as usize], ranged) {
                                         #[cfg(feature = "diagnostics")]
@@ -9748,7 +9813,7 @@ impl Batch {
                                         }
                                         skipped += 1;
                                     } else {
-                                        dirty_mask |= 1u32 << k;
+                                        dirty_mask |= 1u64 << k;
                                     }
                                 }
                             }
@@ -9757,8 +9822,18 @@ impl Batch {
                         for k in 0..count {
                             match states[k] {
                                 crate::shadow::NothingNewState::Clean => skipped += 1,
-                                _ => dirty_mask |= 1u32 << k,
+                                _ => dirty_mask |= 1u64 << k,
                             }
+                        }
+                    }
+                    while recheck_mask != 0 {
+                        let k = recheck_mask.trailing_zeros() as usize;
+                        recheck_mask &= recheck_mask - 1;
+                        let (shadow, from, to) = &refreshes[base_i + k];
+                        if shadow.nothing_new(*from, *to - *from) {
+                            skipped += 1;
+                        } else {
+                            dirty_mask |= 1u64 << k;
                         }
                     }
                     if skipped > 0 {
