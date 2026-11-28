@@ -102,8 +102,8 @@ $settings = @{
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
     VICTORY_TEXTURE_STAGE_MS = '16'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '92'; VICTORY_TEXTURE_MAX = '2048'
     VICTORY_VRAM_RESERVE = 'max'; VICTORY_POOL_FULLEST = '1'; VICTORY_TEXTURE_DEAD = '1'; VICTORY_TEXTURE_FAVOR_REUSED = '1'
-    # Upstream r26+: ambient passes built off-thread + prioritize current-frame pipelines first
-    VICTORY_AMBIENT_ASIDE = '1'; VICTORY_PIPELINE_NOW_FIRST = '1'
+    # Upstream r26+: ambient passes built off-thread + prioritize current-frame pipelines first + overlap write-watch ask with card_steps planning (+5.6% FPS)
+    VICTORY_AMBIENT_ASIDE = '1'; VICTORY_PIPELINE_NOW_FIRST = '1'; VICTORY_ASK_FIRST = '1'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'
     # Descriptor heaps' records
@@ -117,8 +117,9 @@ $settings = @{
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
-    # 6 pipeline workers (1 per physical core on 5600X) + NOW_FIRST=1: fast startup without starving game/audio/thin on mid-street first-binds
-    VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = '6'; VICTORY_PIPELINE_SLOW = '0'
+    # Pipelines the library cannot hold are made again every start: 12 makers at normal priority and no slow limit
+    # finish them before the world (avoids the title's ~30s first-frame watchdog on cold cache) + NOW_FIRST=1 prioritizes active draws
+    VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = '12'; VICTORY_PIPELINE_SLOW = '0'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
     VICTORY_SLOT_EVICT = '1'
     VICTORY_ALLOCATOR_TRIM = '1'
