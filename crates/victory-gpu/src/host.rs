@@ -527,17 +527,42 @@ pub(crate) fn retire<T: 'static>(object: T) {
         .push_back((started, Retired::Any(Box::new(object))));
 }
 
-/// [`retire`] for a resource.
+thread_local! {
+    static RETIRE_TLS: std::cell::RefCell<Vec<ID3D12Resource>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const RETIRE_TLS_BATCH: usize = 32;
+
+/// [`retire`] for a resource, batched per thread to avoid locking `RETIRED`
+/// and querying submission counters on every dynamic descriptor slot.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
+    let batch = RETIRE_TLS.with(|tls| {
+        let mut buf = tls.borrow_mut();
+        buf.push(object);
+        if buf.len() >= RETIRE_TLS_BATCH {
+            Some(std::mem::take(&mut *buf))
+        } else {
+            None
+        }
+    });
+    if let Some(objects) = batch {
+        retire_resources(objects);
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+}
+
+/// Flushes any resources still buffered in this thread's `RETIRE_TLS` batch.
+pub(crate) fn flush_retired_tls() {
+    let batch = RETIRE_TLS.with(|tls| {
+        let mut buf = tls.borrow_mut();
+        if buf.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut *buf))
+        }
+    });
+    if let Some(objects) = batch {
+        retire_resources(objects);
+    }
 }
 
 /// Batched [`retire_resource`]: acquires `RETIRED` once for a whole worker batch.
@@ -575,10 +600,15 @@ fn bury_lag() -> u64 {
     })
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
-fn bury(finished: u64) {
+/// Whether retired D3D12 objects are dropped asynchronously on a background
+/// reaper thread (`VICTORY_BURY_ASYNC=0` drops them inline on the relay thread).
+fn bury_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BURY_ASYNC").is_none_or(|v| v != "0"))
+}
+
+/// Drops what waited for submissions up to `finished` ([`bury_lag`]) inline.
+fn bury_now(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -589,6 +619,57 @@ fn bury(finished: u64) {
         retired.drain(..n).collect()
     };
     drop(done);
+}
+
+/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
+/// numbers come in order, but for threads that overtake each other: one of
+/// those is dropped a little later than it could be.
+fn bury(finished: u64) {
+    if !bury_async() {
+        bury_now(finished);
+        return;
+    }
+    static TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WAKE: OnceLock<(Mutex<u64>, std::sync::Condvar)> = OnceLock::new();
+    TARGET.fetch_max(finished, Ordering::Release);
+    let last = LAST_WAKE.load(Ordering::Relaxed);
+    if finished.saturating_sub(last) < 16 {
+        return;
+    }
+    if LAST_WAKE
+        .compare_exchange(last, finished, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let pair = WAKE.get_or_init(|| {
+        let pair = (Mutex::new(0u64), std::sync::Condvar::new());
+        let _ = std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(move || {
+                let mut seen = 0u64;
+                loop {
+                    let target = {
+                        let (lock, cvar) = WAKE.get().expect("bury wake initialized");
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while *guard <= seen {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *guard
+                    };
+                    seen = target;
+                    let latest = TARGET.load(Ordering::Acquire).max(target);
+                    let _ = std::panic::catch_unwind(|| bury_now(latest));
+                }
+            });
+        pair
+    });
+    let mut guard = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+    if finished > *guard {
+        *guard = finished;
+        pair.1.notify_one();
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and

@@ -849,6 +849,7 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that host heap instance (`id`) still exists.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
@@ -856,6 +857,51 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(id, first, n);
+    }
+}
+
+/// Gives back a whole list's `(heap, id, first, n)` dynamic slot allocations
+/// under a single `SHADER_HEAPS` read lock and one `HostHeap::next` lock per heap.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(items: &[(usize, u64, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let first_heap = items[0].0;
+    if items.iter().all(|&(h, ..)| h == first_heap) {
+        if heaps.iter().any(|&(_, _, h)| h == first_heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(first_heap as *const Heap) }.host.get()
+        {
+            let mut ranges = [(0u64, 0u32, 0u32); 64];
+            let mut idx = 0;
+            while idx < items.len() {
+                let take = (items.len() - idx).min(ranges.len());
+                for (dst, &(_, id, first, n)) in ranges[..take].iter_mut().zip(&items[idx..idx + take]) {
+                    *dst = (id, first, n);
+                }
+                host.release_batch(&ranges[..take]);
+                idx += take;
+            }
+        }
+        return;
+    }
+    let mut grouped: Vec<(usize, Vec<(u64, u32, u32)>)> = Vec::new();
+    for &(heap, id, first, n) in items {
+        if let Some((_, list)) = grouped.iter_mut().find(|(h, _)| *h == heap) {
+            list.push((id, first, n));
+        } else {
+            grouped.push((heap, vec![(id, first, n)]));
+        }
+    }
+    for (heap, ranges) in grouped {
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(&ranges);
+        }
     }
 }
 
@@ -1059,7 +1105,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1116,16 +1162,22 @@ impl View {
 /// without the address: as many as the title has kinds of textures and
 /// buffers, however often it moves them).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
+type FastViewMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
 struct Views {
+    /// Whether this table is the global [`VIEWS`] table (mirrors generations
+    /// into lock-free [`ENTRY_GENS`]). False for isolated unit-test tables.
+    global: bool,
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: FastViewMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: FastViewMap<Shape, u32>,
     /// Entries of views that no resource releases (constant buffer views
     /// and views of placed memory that did not fit a record), oldest first,
     /// with the generation each was made at: past [`ownerless_cap`] the
@@ -1137,14 +1189,17 @@ struct Views {
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
 /// or shape) and a released resource take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
-    ownerless: std::collections::VecDeque::new(),
+static VIEWS: std::sync::LazyLock<std::sync::RwLock<Views>> = std::sync::LazyLock::new(|| {
+    std::sync::RwLock::new(Views {
+        global: true,
+        list: Vec::new(),
+        index: FastViewMap::default(),
+        by_resource: std::collections::BTreeMap::new(),
+        free: Vec::new(),
+        shapes: Vec::new(),
+        shape_index: FastViewMap::default(),
+        ownerless: std::collections::VecDeque::new(),
+    })
 });
 
 /// How many table entries of views without a resource are kept
@@ -1165,7 +1220,7 @@ fn ownerless_cap() -> usize {
             .unwrap_or(1 << 20)
     })
 }
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -1308,6 +1363,7 @@ impl Views {
     }
 
     /// The view of placed memory [`placed_words`] named.
+    #[allow(dead_code)]
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
         let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
@@ -1357,7 +1413,11 @@ impl Views {
             return;
         }
         self.index.remove(&view);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        let next_gen = ((generation + 1) & GENERATIONS).max(1);
+        self.list[i as usize].1 = next_gen;
+        if self.global {
+            entry_gen_store(i, next_gen);
+        }
         self.free.push(i);
     }
 
@@ -1382,8 +1442,116 @@ impl Views {
                 i
             }
         };
-        [i, self.list[i as usize].1]
+        let gen_val = self.list[i as usize].1;
+        if self.global {
+            entry_gen_store(i, gen_val);
+        }
+        [i, gen_val]
     }
+}
+
+/// Lock-free segmented per-slot generation table for [`Views::list`].
+/// `forget()` and `free_ownerless()` update only the freed slot's atomic
+/// generation so unrelated entries in every thread's TLS cache remain valid.
+const GEN_CHUNK_SHIFT: usize = 12;
+const GEN_CHUNK_SIZE: usize = 1 << GEN_CHUNK_SHIFT;
+const GEN_CHUNKS: usize = 512; // up to 2,097,152 table slots (covers 1M+ ownerless cap)
+
+static ENTRY_GENS: [std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32; GEN_CHUNK_SIZE]>>; GEN_CHUNKS] =
+    [const { std::sync::OnceLock::new() }; GEN_CHUNKS];
+
+#[inline]
+fn entry_gen_store(i: u32, gen_val: u32) {
+    let chunk = (i as usize) >> GEN_CHUNK_SHIFT;
+    if let Some(slot) = ENTRY_GENS.get(chunk) {
+        let table = slot.get_or_init(|| {
+            (0..GEN_CHUNK_SIZE)
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .unwrap()
+        });
+        table[(i as usize) & (GEN_CHUNK_SIZE - 1)].store(gen_val, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[inline]
+fn entry_gen_load(i: u32) -> u32 {
+    let chunk = (i as usize) >> GEN_CHUNK_SHIFT;
+    let Some(slot) = ENTRY_GENS.get(chunk) else { return 0 };
+    let Some(table) = slot.get() else { return 0 };
+    table[(i as usize) & (GEN_CHUNK_SIZE - 1)].load(std::sync::atomic::Ordering::Acquire)
+}
+
+const TLS_SHAPE_SLOTS: usize = 1024;
+const TLS_ENTRY_SLOTS: usize = 2048;
+const TLS_VIEW_WORDS_BUCKETS: usize = 1024;
+
+#[derive(Clone, Default)]
+struct TlsViewEntry {
+    i: u32,
+    generation: u32,
+    view: Option<View>,
+}
+
+struct TlsViewsCache {
+    /// Append-only `Views::shapes` cache (`shape_id -> Shape`). Never invalidated.
+    shapes: Box<[Option<(u32, Shape)>; TLS_SHAPE_SLOTS]>,
+    /// Reverse `Shape -> shape_id` map for `words_for(View::Placed(..))`.
+    shape_ids: FastViewMap<Shape, u32>,
+    /// Per-slot generation-validated table entry cache (`(i, generation) -> View`).
+    entries: Box<[TlsViewEntry; TLS_ENTRY_SLOTS]>,
+    /// 2-way set-associative reverse `View -> (i, generation)` cache for `words_for()`,
+    /// validated lock-free via `entry_gen_load(i) == generation`.
+    view_words: Box<[[Option<(View, u32, u32)>; 2]; TLS_VIEW_WORDS_BUCKETS]>,
+}
+
+impl TlsViewsCache {
+    fn new() -> Self {
+        Self {
+            shapes: vec![None; TLS_SHAPE_SLOTS].into_boxed_slice().try_into().ok().unwrap(),
+            shape_ids: FastViewMap::default(),
+            entries: vec![TlsViewEntry::default(); TLS_ENTRY_SLOTS].into_boxed_slice().try_into().ok().unwrap(),
+            view_words: vec![[None, None]; TLS_VIEW_WORDS_BUCKETS].into_boxed_slice().try_into().ok().unwrap(),
+        }
+    }
+}
+
+thread_local! {
+    static TLS_VIEWS: std::cell::RefCell<TlsViewsCache> = std::cell::RefCell::new(TlsViewsCache::new());
+}
+
+#[inline]
+fn hash_view(view: &View) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::host::AddressHash::default();
+    view.hash(&mut h);
+    let v = h.finish();
+    (v ^ (v >> 32)) as usize
+}
+
+#[inline]
+fn build_placed_view(shape: &Shape, address: u64) -> View {
+    let (unordered, resource, rest) = *shape;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
+/// Fast lock-free decode for inline constant buffer view records, skipping
+/// `ListViews` misses and double `view_at` decoding on the ~14k CBVs/frame.
+#[inline]
+pub(crate) fn inline_constant(words: [u32; 3]) -> Option<(u64, u32)> {
+    if words[0] == VIEW_TAG && (words[2] >> KIND_SHIFT) == CONSTANT {
+        if let View::Constant(address, size) = constant_of(words[1], words[2]) {
+            return Some((address, size));
+        }
+    }
+    None
 }
 
 /// The two words that name `view` in a record: the view itself where its
@@ -1401,10 +1569,24 @@ fn words_for(view: View) -> [u32; 2] {
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
+                    // Nearly every placed view has a shape seen before: check append-only TLS first.
+                    let cached = TLS_VIEWS.with(|c| c.borrow().shape_ids.get(&shape).copied());
+                    let shape_id = match cached {
+                        Some(id) => Some(id),
+                        None => {
+                            let known = views_read().shape_index.get(&shape).copied();
+                            let resolved = known.or_else(|| views_write().shape(shape));
+                            if let Some(id) = resolved {
+                                TLS_VIEWS.with(|c| {
+                                    let mut c = c.borrow_mut();
+                                    c.shape_ids.insert(shape, id);
+                                    c.shapes[(id as usize) & (TLS_SHAPE_SLOTS - 1)] = Some((id, shape));
+                                });
+                            }
+                            resolved
+                        }
+                    };
+                    if let Some(shape) = shape_id {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
                     }
@@ -1413,11 +1595,40 @@ fn words_for(view: View) -> [u32; 2] {
             _ => {}
         }
     }
-    // A view written before keeps its entry and generation.
-    if let Some(words) = views_read().entry_of(&view) {
+    // A view written before keeps its entry and generation: check lock-free 2-way TLS first.
+    let vh = hash_view(&view) & (TLS_VIEW_WORDS_BUCKETS - 1);
+    let cached_words = TLS_VIEWS.with(|c| {
+        let c = c.borrow();
+        for way in &c.view_words[vh] {
+            if let Some((v, i, g)) = way.as_ref()
+                && *v == view
+                && entry_gen_load(*i) == *g
+            {
+                return Some([*i, *g]);
+            }
+        }
+        None
+    });
+    if let Some(words) = cached_words {
         return words;
     }
-    views_write().entry(view)
+    let words = if let Some(words) = views_read().entry_of(&view) {
+        words
+    } else {
+        views_write().entry(view.clone())
+    };
+    let [i, g] = words;
+    if entry_gen_load(i) == g {
+        TLS_VIEWS.with(|c| {
+            let mut c = c.borrow_mut();
+            let bucket = &mut c.view_words[vh];
+            bucket[1] = bucket[0].take();
+            bucket[0] = Some((view.clone(), i, g));
+            let slot_idx = (i as usize ^ (g as usize).wrapping_mul(0x9E37_79B9)) & (TLS_ENTRY_SLOTS - 1);
+            c.entries[slot_idx] = TlsViewEntry { i, generation: g, view: Some(view) };
+        });
+    }
+    words
 }
 
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
@@ -1523,6 +1734,8 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+#[cfg(windows)]
+static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
@@ -1532,6 +1745,7 @@ pub(crate) fn texture_made(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(resource);
+    HAS_MADE_LATE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
@@ -1564,6 +1778,9 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
+    if !HAS_MADE_LATE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
         let handles = WAITING
@@ -1710,7 +1927,9 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        let next_gen = ((generation + 1) & GENERATIONS).max(1);
+        views.list[i as usize].1 = next_gen;
+        entry_gen_store(i, next_gen);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1722,17 +1941,75 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            let live_gen = entry_gen_load(i);
+            if live_gen != 0 && live_gen != generation {
+                // Slot was forgotten or reused under a newer generation: stale, zero locks.
+                return None;
+            }
+            let slot_idx = (i as usize ^ (generation as usize).wrapping_mul(0x9E37_79B9)) & (TLS_ENTRY_SLOTS - 1);
+            if live_gen == generation {
+                let hit = TLS_VIEWS.with(|c| {
+                    let c = c.borrow();
+                    let entry = &c.entries[slot_idx];
+                    if entry.i == i && entry.generation == generation {
+                        entry.view.clone()
+                    } else {
+                        None
+                    }
+                });
+                if hit.is_some() {
+                    return hit;
+                }
+            }
+            let found = {
+                let views = views_read();
+                let (view, current) = views.list.get(i as usize)?;
+                (*current == generation).then(|| view.clone())
+            };
+            if let Some(ref view) = found
+                && live_gen == generation
+            {
+                TLS_VIEWS.with(|c| {
+                    let mut c = c.borrow_mut();
+                    c.entries[slot_idx] = TlsViewEntry {
+                        i,
+                        generation,
+                        view: Some(view.clone()),
+                    };
+                });
+            }
+            found
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => {
+            let p = payload(i, generation);
+            let address = p & ((1 << PLACED_ADDRESS_BITS) - 1);
+            let shape_id = (p >> PLACED_ADDRESS_BITS) as u32;
+            let slot_idx = (shape_id as usize) & (TLS_SHAPE_SLOTS - 1);
+            let cached = TLS_VIEWS.with(|c| {
+                let c = c.borrow();
+                c.shapes[slot_idx]
+                    .as_ref()
+                    .and_then(|(id, s)| (*id == shape_id).then(|| build_placed_view(s, address)))
+            });
+            if cached.is_some() {
+                return cached;
+            }
+            let shape = {
+                let views = views_read();
+                *views.shapes.get(shape_id as usize)?
+            };
+            TLS_VIEWS.with(|c| {
+                c.borrow_mut().shapes[slot_idx] = Some((shape_id, shape));
+            });
+            Some(build_placed_view(&shape, address))
+        }
         _ => None,
     }
 }
 
 /// The words of the record at `handle`, if they are a view's.
+#[allow(dead_code)]
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;
@@ -1742,17 +2019,23 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     (words[0] == VIEW_TAG).then_some(words)
 }
 
+/// The view for pre-read record words `words`, if they are a valid view record.
+#[inline]
+pub(crate) fn view_from_words(words: [u32; 3]) -> Option<View> {
+    if words[0] != VIEW_TAG {
+        return None;
+    }
+    view_at(words[1], words[2])
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    if tag != VIEW_TAG {
-        return None;
-    }
-    view_at(i, generation)
+    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    view_from_words(words)
 }
 
 /// A description of `N` words, if the title passes one.
@@ -2363,12 +2646,13 @@ mod tests {
     #[test]
     fn ownerless_entries_are_capped() {
         let mut views = Views {
+            global: false,
             list: Vec::new(),
-            index: std::collections::BTreeMap::new(),
+            index: FastViewMap::default(),
             by_resource: std::collections::BTreeMap::new(),
             free: Vec::new(),
             shapes: Vec::new(),
-            shape_index: std::collections::BTreeMap::new(),
+            shape_index: FastViewMap::default(),
             ownerless: std::collections::VecDeque::new(),
         };
         let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);

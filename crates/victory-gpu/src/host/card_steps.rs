@@ -737,18 +737,31 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     (place(reader)? >= cut).then_some(cut)
 }
 
-/// Per-submission cache of readable 4 KiB pages with a single-page fast path
-/// (fills sit ~8 per page, so ~87% of probes hit `last` without hashing).
+/// Cross-submission cache of readable 4 KiB pages, automatically invalidated
+/// whenever `crate::watch::changes()` advances (any map/unmap/remap), plus a
+/// single-page fast path (~87% of constant fills hit `last` without hashing).
 struct PageCache {
+    epoch: u64,
     last: usize,
     known: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
 }
 
+static PERSISTENT_PAGES: Mutex<Option<PageCache>> = Mutex::new(None);
+
 impl PageCache {
-    fn new(cap: usize) -> Self {
+    fn new(epoch: u64) -> Self {
         Self {
+            epoch,
             last: usize::MAX,
-            known: std::collections::HashSet::with_capacity_and_hasher(cap, Default::default()),
+            known: std::collections::HashSet::with_capacity_and_hasher(1024, Default::default()),
+        }
+    }
+
+    fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch || self.known.len() >= 8192 {
+            self.epoch = epoch;
+            self.last = usize::MAX;
+            self.known.clear();
         }
     }
 
@@ -989,7 +1002,10 @@ impl Host {
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
         let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::with_capacity_and_hasher(chosen.len().min(4096), Default::default());
-        let mut room = PageCache::new((chosen.len() / 8).clamp(64, 2048));
+        let epoch = crate::watch::changes();
+        let mut room_guard = PERSISTENT_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let room = room_guard.get_or_insert_with(|| PageCache::new(epoch));
+        room.sync_epoch(epoch);
         let mut end = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
@@ -1047,6 +1063,7 @@ impl Host {
                 to,
             });
         }
+        drop(room_guard);
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");

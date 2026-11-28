@@ -4611,6 +4611,23 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        let upcheck = crate::host::upcheck::on();
+        // Fast path: brand-new range without upcheck copies directly into `self.data`
+        // (avoids 64 KiB TLS double-copy and per-page locks).
+        if whole && !upcheck {
+            let len = to - from;
+            // SAFETY: inside the mapping of the copy's CPU side, exclusively
+            // written here for `[from, to)`.
+            crate::host::copy_mapped(unsafe { self.data.add(from - start) }, from as *const u8, len, false);
+            self.changed(from - start, to - start);
+            self.card_changed(from - start, to - start);
+            SEND[0].fetch_add(len as u64, Ordering::Relaxed);
+            SEND[2].fetch_add(len as u64, Ordering::Relaxed);
+            SEND[3].fetch_add(1, Ordering::Relaxed);
+            return len;
+        }
+        let mut all_card_runs: Vec<(usize, usize)> = Vec::new();
+        let (mut send_total, mut send_same, mut send_bytes, mut send_runs) = (0u64, 0u64, 0u64, 0u64);
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -4624,25 +4641,40 @@ impl Shadow {
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let was = upcheck.then(|| held.to_vec());
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
+                let off_base = at - start;
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
+                    self.changed(off_base + a, off_base + a + len);
+                    all_card_runs.push((off_base + a, off_base + a + len));
+                    send_bytes += len as u64;
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
+                    crate::host::upcheck::note(self.id, off_base, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                send_total += n as u64;
                 if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    send_same += n as u64;
+                } else {
+                    send_runs += runs.len() as u64;
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
         });
+        if !all_card_runs.is_empty() {
+            self.card_changed_runs(all_card_runs.into_iter());
+        }
+        SEND[0].fetch_add(send_total, Ordering::Relaxed);
+        if send_same > 0 {
+            SEND[1].fetch_add(send_same, Ordering::Relaxed);
+        }
+        if send_bytes > 0 {
+            SEND[2].fetch_add(send_bytes, Ordering::Relaxed);
+        }
+        if send_runs > 0 {
+            SEND[3].fetch_add(send_runs, Ordering::Relaxed);
+        }
         to - from
     }
 
