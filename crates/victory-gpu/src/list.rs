@@ -299,6 +299,9 @@ unsafe impl Send for Idle {}
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+/// Approximate length of [`IDLE`] for lock-free pre-checks in [`recycle`].
+#[cfg(windows)]
+static IDLE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
@@ -357,6 +360,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
         let taken = idle.0.pop();
         if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
+            IDLE_COUNT.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
         }
         taken
     };
@@ -375,6 +379,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let mut ready: Vec<(crate::host::HostList, u64)> = Vec::new();
+    let approx = IDLE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -382,7 +388,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if approx + ready.len() >= IDLE_MOST.0 {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();
             continue;
@@ -391,25 +397,36 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
+        ready.push((host, bytes));
+    }
+    if ready.is_empty() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let mut gone: Vec<Idle> = Vec::new();
+    {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            let now = crate::host::now_ms();
-            idle.0.push(Idle(host, bytes, now));
-            idle.1 += bytes;
-            // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
-            // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
-            // frames did not need for that long are destroyed, with their
-            // allocators. Their submissions have run, as every idle list's.
-            if let Some(secs) = idle_trim() {
-                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
-                let gone: Vec<Idle> = idle.0.drain(..n).collect();
-                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
-                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                drop(idle);
-                drop(gone);
+        for (host, bytes) in ready {
+            if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                idle.0.push(Idle(host, bytes, now));
+                idle.1 += bytes;
             }
         }
+        // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
+        // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
+        // frames did not need for that long are destroyed, with their
+        // allocators. Their submissions have run, as every idle list's.
+        if let Some(secs) = idle_trim() {
+            let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+            if n > 0 {
+                gone = idle.0.drain(..n).collect();
+                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        IDLE_COUNT.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
     }
+    drop(gone);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
