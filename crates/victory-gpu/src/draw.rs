@@ -620,10 +620,6 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
-    /// Per-list bump slab of dynamic descriptor slots `(heap_ptr, host_id, next_slot, remaining)`
-    /// carved from `HostHeap::dynamic` in 128-slot chunks to avoid taking the
-    /// global `HostHeap::next` mutex on every fresh table (~10k/frame -> ~500/frame).
-    dynamic_slab: Option<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -650,14 +646,11 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        self.dynamic_slab = None;
         crate::descriptor::release_dynamic_batch(&self.dynamic);
     }
 }
 
 impl State {
-    const DYNAMIC_SLAB: u32 = 32;
-
     fn alloc_dynamic(
         &mut self,
         heap_ptr: usize,
@@ -665,23 +658,6 @@ impl State {
         n: u32,
     ) -> Option<u32> {
         let host_id = host.id();
-        if let Some((slab_heap, slab_id, next, rem)) = &mut self.dynamic_slab
-            && *slab_heap == heap_ptr
-            && *slab_id == host_id
-            && *rem >= n
-        {
-            let first = *next;
-            *next += n;
-            *rem -= n;
-            return Some(first);
-        }
-        if n <= Self::DYNAMIC_SLAB
-            && let Some(base) = host.dynamic(Self::DYNAMIC_SLAB)
-        {
-            self.dynamic.push((heap_ptr, host_id, base, Self::DYNAMIC_SLAB));
-            self.dynamic_slab = Some((heap_ptr, host_id, base + n, Self::DYNAMIC_SLAB - n));
-            return Some(base);
-        }
         let first = host.dynamic(n).or_else(|| {
             crate::host::settle_for_fence();
             host.dynamic(n)
@@ -705,7 +681,6 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        self.dynamic_slab = None;
         crate::descriptor::release_dynamic_batch(&self.dynamic);
         self.dynamic.clear();
         self.fresh_tables.clear();
@@ -1623,9 +1598,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic.clear();
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
         self.graphics.clear();

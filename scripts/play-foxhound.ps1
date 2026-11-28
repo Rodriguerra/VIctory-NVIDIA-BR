@@ -78,7 +78,7 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
-    # Submission and copy machinery (Super-Foxhound r26 znver3 tuned for Ryzen 5 5600X 6C/12T + RTX 3060 12 GB + ReBAR)
+    # Submission and copy machinery (Super-Foxhound r27 znver3 tuned for Ryzen 5 5600X 6C/12T + RTX 3060 12 GB + ReBAR)
     VICTORY_THIN = '1'; VICTORY_THIN_THREADS = '6'; VICTORY_JOIN_PARTS = '48'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '0'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_CARD_BUFFERS_MB = '1536'; VICTORY_WINDOWS_BAR_MB = '1024'
@@ -164,8 +164,8 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
     }
     if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
-    if ($FrameGen) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = '88' }
-    elseif (-not $NoFrameGenReady) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = '90' }
+    if ($FrameGen) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = '80' }
+    elseif (-not $NoFrameGenReady) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = '86' }
 }
 if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 elseif ($fpsWanted -ge 1000) {
