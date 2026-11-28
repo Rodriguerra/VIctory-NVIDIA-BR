@@ -85,8 +85,8 @@ $settings = @{
     VICTORY_CARD_COMPARE_EVERY = '180'; VICTORY_CARD_COMPARE_HOT_SPAN = '45'; VICTORY_FAULT_UNLOCKED = '1'; VICTORY_PLACED_ORDER = '1'; VICTORY_PLACED_READS = '1'
     # Water tiled light wave64 shaders cost ~64ms on RTX 3060 (32-lane); off by default, toggleable anytime in F1
     VICTORY_WATER_LIGHT = '0'
-    # Exact DXIL shader optimizer passes (EXT_FOLD + MEM_FWD + LICM + BARRIERS; bit-exact verified on RTX 3060)
-    VICTORY_SHADER_OPT = '1983'
+    # Exact DXIL shader optimizer passes (+WIDE 128-bit loads) + NVIDIA native FMNMX/FMUL float lowering (MAX_MIN|LEGACY|MED3)
+    VICTORY_SHADER_OPT = '2047'; VICTORY_HOST_FLOAT = '7'
     # Shader writes into >=256 KB write-combined copies (and mixed-buffer GPU-RO/WC sub-ranges) stay on the card
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '256'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)

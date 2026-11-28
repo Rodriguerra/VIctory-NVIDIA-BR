@@ -362,6 +362,19 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// Explicit host float lowering bits (`VICTORY_HOST_FLOAT`, same bitmask as
+/// [`rdna`]; `0` when unset) applied on any GPU vendor (e.g. `7` = `MAX_MIN |
+/// LEGACY | MED3` on NVIDIA Ampere to replace 9–18-op signed-zero/NaN software
+/// emulations with native single-cycle `FMNMX`/`FMUL` instructions while
+/// keeping `FRACT` exact).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_HOST_FLOAT").ok();
+        parse_set(value.as_deref(), 0, rdna::ALL)
+    })
+}
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
