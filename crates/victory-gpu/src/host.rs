@@ -2386,6 +2386,24 @@ fn scratch_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a list's upload buffers (`HostList::upload`: title buffer copies, texture uploads
+/// and clears; and its scratch past [`SCRATCH_CHUNK`]) come from pooled power-of-two chunks
+/// returned when lists reset ([`SPARE`] for upload heaps, [`SPARE_SHARED`] for `card_steps=2`
+/// shared UAV heaps) instead of calling `CreateCommittedResource` per copy (~700/sec).
+/// `VICTORY_UPLOAD_POOL=0`: one made per copy, as before.
+fn upload_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_POOL").is_none_or(|v| v != "0"))
+}
+
+/// The smallest pooled upload buffer (the size of a placed resource's alignment).
+const UPLOAD_POOL_LEAST: u64 = 64 << 10;
+/// The largest one pooled: bigger ones are rare and would crowd the spare chunks out.
+const UPLOAD_POOL_MOST: u64 = 16 << 20;
+/// Pooled upload buffers since the start: taken from spare chunks, made new.
+pub(crate) static UPLOAD_POOL_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
@@ -2822,7 +2840,7 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
-    /// Standalone upload footprints kept through this list's fence (movie planes).
+    /// Standalone upload footprints kept through this list's fence (movie planes, pooled uploads).
     plane_uploads: Vec<(Chunk, u64)>,
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
@@ -8018,11 +8036,61 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
+    /// With [`upload_pool`]: a pooled upload buffer of `size` bytes or more
+    /// (rounded up to a power of two in `64 KiB..=16 MiB`) from [`SPARE`],
+    /// zeroed on reuse so unwritten texture padding stays clean.
+    fn pooled_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if !upload_pool() || size > UPLOAD_POOL_MOST {
+            return None;
+        }
+        let class = size.max(UPLOAD_POOL_LEAST).next_power_of_two();
+        let spare = if scratch_pool() {
+            SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(class)
+        } else {
+            None
+        };
+        let chunk = match spare {
+            Some(chunk) => {
+                ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[4].fetch_sub(class, Ordering::Relaxed);
+                ALIVE[5].fetch_add(1, Ordering::Relaxed);
+                // SAFETY: persistent mapping of `class >= size` bytes; no list holds it.
+                unsafe { std::ptr::write_bytes(chunk.data as *mut u8, 0, size as usize) };
+                let taken = UPLOAD_POOL_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+                if taken == 200 || taken == 1000 || taken.is_multiple_of(5_000) {
+                    tracing::info!(
+                        taken,
+                        made = UPLOAD_POOL_STATS[1].load(Ordering::Relaxed),
+                        "list upload pool (VICTORY_UPLOAD_POOL=1): reused vs created buffers"
+                    );
+                }
+                chunk
+            }
+            None => {
+                let (buffer, data) = host.upload_buffer(class)?;
+                name(&buffer, || format!("list upload {class:#x} (pooled)"));
+                ALIVE[1].fetch_add(1, Ordering::Relaxed);
+                ALIVE[2].fetch_add(class, Ordering::Relaxed);
+                UPLOAD_POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+                Chunk { buffer, data: data as usize }
+            }
+        };
+        let data = chunk.data as *mut u8;
+        let buffer = chunk.buffer.clone();
+        self.deferred().plane_uploads.push((chunk, class));
+        Some((buffer, data))
+    }
+
     /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// reset: pooled from [`SPARE`] when `card_steps <= 1` (matches 62bba05;
+    /// `card_steps > 1` uses GPU-written `shared_buffer` which must not be
+    /// zeroed/reused before `bury_lag()`).
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if card_steps::stage() <= 1
+            && let Some(made) = self.pooled_upload(host, size)
+        {
+            return Some(made);
+        }
         // With [`card_steps`] the card may be the one that fills it.
         let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
         name(&buffer, || format!("list upload {size:#x}"));
@@ -8054,6 +8122,9 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
+            if let Some((buffer, data)) = self.pooled_upload(host, len) {
+                return Some((buffer, 0, data));
+            }
             let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);

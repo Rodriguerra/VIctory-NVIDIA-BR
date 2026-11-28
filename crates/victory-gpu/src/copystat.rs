@@ -872,6 +872,11 @@ fn log_memory() {
         mb(made[5]),
     );
     tracing::info!(
+        "lists' upload buffers (VICTORY_UPLOAD_POOL): {} taken from spare chunks, {} made",
+        crate::host::UPLOAD_POOL_STATS[0].load(Relaxed),
+        crate::host::UPLOAD_POOL_STATS[1].load(Relaxed),
+    );
+    tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()
     );
