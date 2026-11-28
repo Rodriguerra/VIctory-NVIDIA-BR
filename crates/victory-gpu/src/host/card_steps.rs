@@ -142,11 +142,17 @@ fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
     if placed.is_empty() {
         return 0;
     }
+    let min_dst = placed.iter().map(|&(_, (a, _), _)| a).min().unwrap_or(usize::MAX);
+    let max_dst = placed.iter().map(|&(_, (_, b), _)| b).max().unwrap_or(0);
+    let first_placed = placed[0].0;
     let mut moved = 0;
-    for i in 0..does.len() {
+    for i in first_placed + 1..does.len() {
         let Does::Fill { src, len, asked, to: true } = does[i] else {
             continue;
         };
+        if src + len <= min_dst || src >= max_dst {
+            continue;
+        }
         // From the fill back: each copy at its place whose bytes it reads (a copy may read
         // what one ahead of it wrote).
         let (mut at, mut before, mut waits) = (src, i, asked);
@@ -183,13 +189,11 @@ fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
 /// refused all the same.
 const PLACED_READER: &str = "a step other than a fill done on the card reads what a copy at its place writes";
 
-/// Whether a step reads the destination of a copy at its place whose source or destination
-/// flights may write: title memory does not hold that copy's bytes until they have landed
-/// (`place::Placed`), so a texture, expanded vertices, a buffer copy or a fill that reads them
-/// there reads what was there before. Without [`read_behind_placed`] the fills behind the copy
-/// had the submission refused, and it waited; with them out of the way nothing did.
-/// Seen as one character's skin drawn as coloured noise for some seconds in the opening (runs
-/// d1 and rel2b of 2026-11-27, not in v5q and v6q with the same switches).
+/// Whether a step behind a copy at its place reads its destination while flights
+/// may write its source or destination: title memory does not hold that copy's
+/// bytes until they have landed (`place::Placed`), so a step after `p` reading
+/// them on the CPU would read what was there before. Steps ahead of `p` (`i < p`)
+/// intentionally read the pre-copy bytes and are not affected.
 fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
     does.iter().enumerate().any(|(p, d)| {
         let Does::Placed { dst, src, len } = *d else {
@@ -199,10 +203,10 @@ fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
             return false;
         }
         let to = (dst, dst + len);
-        does.iter().enumerate().any(|(i, r)| match *r {
+        does[p + 1..].iter().any(|r| match *r {
             Does::Read { from, to: end, .. } => meet((from, end), to),
             Does::Copy { src, len: n, .. } | Does::Fill { src, len: n, .. } => meet((src, src + n), to),
-            Does::Placed { src, len: n, .. } => i != p && meet((src, src + n), to),
+            Does::Placed { src, len: n, .. } => meet((src, src + n), to),
             _ => false,
         })
     })

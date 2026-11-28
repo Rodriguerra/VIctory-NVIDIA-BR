@@ -3844,11 +3844,13 @@ impl HostHeap {
         self.keep(index, holds.then(|| buffer.clone()));
     }
 
-    /// Batched [`Self::constant_at`]: reuses precomputed `gpu_base` (avoiding a
-    /// COM `GetGPUVirtualAddress` per slot) and appends any replaced resource to
-    /// `retired` so the caller can call `retire_resources` once per worker.
-    pub(crate) fn constant_at_batched(
+    /// Batched [`Self::constant_at`]: reuses precomputed `gpu_base`, `host`,
+    /// `staged_slot`, and `holds` across thousands of slots per worker.
+    pub(crate) fn constant_at_fast(
         &self,
+        host: &crate::host::Host,
+        staged_slot: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+        holds: bool,
         index: u32,
         buffer: &ID3D12Resource,
         gpu_base: u64,
@@ -3856,44 +3858,68 @@ impl HostHeap {
         size: u32,
         retired: &mut Vec<ID3D12Resource>,
     ) {
-        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
-        let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu_base + offset,
             SizeInBytes: constant_bytes(size),
         };
+        let dst = self.cpu(index);
         // SAFETY: a slot of our heap; the memory is the caller's.
         unsafe {
-            host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
+            match staged_slot {
+                Some(stage) => {
+                    host.device.CreateConstantBufferView(Some(&desc), stage);
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        dst,
+                        stage,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+                None => host.device.CreateConstantBufferView(Some(&desc), dst),
+            }
         };
-        self.put(index);
-        // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
-        if let Some(twin) = twin {
-            let first = offset / 4;
-            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_TYPELESS,
-                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_SRV {
-                        FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
-                        StructureByteStride: 0,
-                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                    },
-                },
-            };
-            // SAFETY: as above, and a slot of our heaps.
-            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(index as usize) {
+            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
-        self.twin_made(index, twin.is_some());
+        // Only pay twin lookup/update when this heap actually carries raw twins.
+        if self.raw > 0 {
+            let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
+            if let Some(twin) = twin {
+                let first = offset / 4;
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: first,
+                            NumElements: desc.SizeInBytes / 4,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                // SAFETY: as above, and a slot of our heaps.
+                unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+            }
+            self.twin_made(index, twin.is_some());
+        }
         self.write_stride(index, 0);
         if let Some(old) = self.keep_returning_ref(index, holds.then_some(buffer)) {
             retired.push(old);
         }
+    }
+
+    /// Pre-resolves the current thread's CBV/SRV/UAV staging handle once per batch.
+    pub(crate) fn cbv_staged_handle() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        staged(false, 0)
+    }
+
+    /// Whether descriptor slots keep a strong reference to their backing resource.
+    pub(crate) fn slot_holds() -> bool {
+        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"))
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:

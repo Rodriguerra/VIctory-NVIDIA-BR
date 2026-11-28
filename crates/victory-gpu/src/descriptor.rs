@@ -903,6 +903,11 @@ pub(crate) fn constant_slots(
     gpu_base: u64,
     slots: impl IntoIterator<Item = (usize, u32, u64, u32)>,
 ) {
+    let Some(host_dev) = crate::host::host() else {
+        return;
+    };
+    let staged_slot = host::HostHeap::cbv_staged_handle();
+    let holds = host::HostHeap::slot_holds();
     let mut retired = Vec::new();
     {
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -922,7 +927,7 @@ pub(crate) fn constant_slots(
                 }
             };
             if let Some(host) = host {
-                host.constant_at_batched(index, buffer, gpu_base, at, size, &mut retired);
+                host.constant_at_fast(host_dev, staged_slot, holds, index, buffer, gpu_base, at, size, &mut retired);
             }
         }
     }
