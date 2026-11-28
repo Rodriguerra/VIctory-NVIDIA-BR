@@ -891,31 +891,101 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Write-capable states in legacy `D3D12_RESOURCE_STATES` (GDKX 2026.10 `d3d12_xs.h`).
+const LEGACY_WRITE_STATES: u32 =
+    0x0000_0004 // RENDER_TARGET
+    | 0x0000_0008 // UNORDERED_ACCESS
+    | 0x0000_0010 // DEPTH_WRITE
+    | 0x0000_0100 // STREAM_OUT
+    | 0x0000_0400 // COPY_DEST
+    | 0x0000_1000 // RESOLVE_DEST
+    | 0x0002_0000 // VIDEO_DECODE_WRITE
+    | 0x0008_0000 // VIDEO_PROCESS_WRITE
+    | 0x0080_0000; // VIDEO_ENCODE_WRITE
+
+/// Scarlett-only compression/expansion hint bits in `D3D12_RESOURCE_STATES`
+/// (`D3D12XBOX_RESOURCE_STATE_PRESERVE_*`, bits 25..=31 in `d3d12_xs.h`).
+const XBOX_STATE_HINTS: u32 = 0xFE00_0000;
+
+/// Returns whether a legacy `D3D12_RESOURCE_BARRIER` on a title buffer requires
+/// a host global `UAV_BARRIER` (and `State::synced`).
+///
+/// Per GDKX 2026.10 `d3d12_xs.h` & `d3d12x-differences-from-pc.md`:
+/// - `BEGIN_ONLY` split barriers (`flags & 1 != 0`) only start a split barrier;
+///   the ordering happens at `END_ONLY`.
+/// - Pure read-to-read buffer transitions (such as `GENERIC_READ` <->
+///   `INDIRECT_ARGUMENT`, which Scarlett requires explicitly because Xbox's
+///   `GENERIC_READ` omits `INDIRECT_ARGUMENT`) order no GPU writes.
+/// - `COMMON` (`0`), any write state on either side (RAW/WAR/WAW), non-split
+///   `UAV` barriers (`kind == 2`), and unknown kinds conservatively sync.
+fn buffer_barrier_needs_uav(b: &Barrier) -> bool {
+    const BEGIN_ONLY: u32 = 1;
+    match b.kind {
+        // Transition
+        0 => {
+            if b.flags & BEGIN_ONLY != 0 {
+                return false;
+            }
+            let before = ((b.second >> 32) as u32) & !XBOX_STATE_HINTS;
+            let after = (b.last as u32) & !XBOX_STATE_HINTS;
+            before == 0 || after == 0 || ((before | after) & LEGACY_WRITE_STATES) != 0
+        }
+        // Aliasing (handled per-resource, not a shader write barrier on buffers)
+        1 => false,
+        // UAV barrier (may also use BEGIN_ONLY/END_ONLY on Scarlett)
+        2 => b.flags & BEGIN_ONLY == 0,
+        _ => true,
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
+        && count > 0
     {
-        if count > 0 {
-            with_state(this, |_, state| state.synced());
-        }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
+        let need_uav = barriers.iter().any(|b| {
+            !b.first.is_null()
+                && buffer_barrier_needs_uav(b)
+                && crate::resource::buffer_bytes(b.first).is_some()
+        });
+        // Avoid heap allocation on the hot path (almost all batches have <= 15
+        // entries plus at most one trailing UAV_BARRIER).
+        let mut stack = [UAV_BARRIER; 16];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<Barrier> = Vec::new();
+        let mut push = |item: Barrier| {
+            if overflow.is_empty() && stack_len < stack.len() {
+                stack[stack_len] = item;
+                stack_len += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.reserve(stack_len + 4);
+                    overflow.extend_from_slice(&stack[..stack_len]);
+                }
+                overflow.push(item);
+            }
+        };
+        for b in barriers {
+            if let Some(h) = host_barrier(list, b) {
+                push(h);
+            }
+        }
+        if need_uav {
+            push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        let host: &[Barrier] = if overflow.is_empty() {
+            &stack[..stack_len]
+        } else {
+            &overflow
+        };
         if !host.is_empty() {
+            with_state(this, |_, state| state.synced());
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
@@ -1665,16 +1735,29 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _ = this;
 }
 
-/// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. The host orders
-/// nothing between dispatches by itself: what shaders wrote is waited for
-/// here as at the title's barriers (the ray-tracing structure builder has
-/// no other wait between its stages).
-/// (Arguments may be what earlier shaders wrote from here on:
-/// `State::synced`.)
+/// Scarlett `D3D12XBOX_SYNC_FLAGS` bits that only invalidate read-only shader
+/// caches (`ICACHE_INVALIDATE | ICACHE_RANGE | ICACHE_MARGIN | KCACHE_INVALIDATE`,
+/// per GDKX 2026.10 `d3d12_xs.h`). None of these order GPU shader writes or
+/// require a host UAV barrier / indirect-batch split on PC D3D12.
+const SYNC_READONLY_CACHE_MASK: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0080;
+
+/// Returns whether a Scarlett `SyncTopOfPipeX` / `SyncBottomOfPipeX` call with
+/// `flags` requires a host write-ordering barrier.
+pub(super) fn sync_flags_need_barrier(flags: u32) -> bool {
+    flags != 0 && (flags & !SYNC_READONLY_CACHE_MASK) != 0
+}
+
+/// Pipeline syncs (`SyncTopOfPipeX` / `SyncBottomOfPipeX`, slots 0x418 / 0x420):
+/// waits for earlier work and cache flushes, at the top or bottom of the pipe
+/// `(flags, control, address, size)`. Pure `NONE` or read-only I$/K$ cache
+/// invalidations need no host UAV barrier; all other sync flags emit one and
+/// mark `State::synced`.
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
+        if !sync_flags_need_barrier(flags) {
+            return;
+        }
         with_state(this, |_, state| state.synced());
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -2254,12 +2337,94 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
+/// `D3D12_BARRIER_GROUP` layout per GDKX 2026.10 `d3d12_xs.h`.
+#[repr(C)]
+struct EnhancedBarrierGroup {
+    kind: u32,
+    num_barriers: u32,
+    barriers: *const u8,
+}
+
+/// Write-access bits in `D3D12_BARRIER_ACCESS` (`d3d12_xs.h`):
+/// `RENDER_TARGET (0x8)`, `UNORDERED_ACCESS (0x10)`, `DEPTH_STENCIL_WRITE (0x20)`,
+/// `STREAM_OUTPUT (0x100)`, `COPY_DEST (0x400)`, `RESOLVE_DEST (0x1000)`,
+/// `RAYTRACING_AS_WRITE (0x8000)`, and video writes (`0x40000 | 0x100000 | 0x400000`).
+const ENHANCED_WRITE_ACCESS: u32 =
+    0x0000_0008 | 0x0000_0010 | 0x0000_0020 | 0x0000_0100 | 0x0000_0400 | 0x0000_1000 | 0x0000_8000 | 0x0004_0000 | 0x0010_0000 | 0x0040_0000;
+const ENHANCED_NO_ACCESS: u32 = 0x8000_0000;
+const ENHANCED_SYNC_SPLIT: u32 = 0x8000_0000;
+
+/// Returns whether one enhanced-barrier entry `[sync_before, sync_after,
+/// access_before, access_after]` orders any GPU write hazard (RAW, WAR, WAW,
+/// `COMMON`, or split-barrier completion). Pure read-to-read, `SYNC_NONE`,
+/// split-begin (`SyncAfter == SYNC_SPLIT`), and `NO_ACCESS` transitions need no
+/// host UAV barrier (per GDKX 2026.10 `d3d12_xs.h` &
+/// `gpu-synchronization-scarlett.md`).
+fn enhanced_entry_needs_barrier(sync_before: u32, sync_after: u32, access_before: u32, access_after: u32) -> bool {
+    if sync_before == 0 || sync_after == 0 {
+        return false;
+    }
+    if sync_after == ENHANCED_SYNC_SPLIT {
+        return false;
+    }
+    if sync_before == ENHANCED_SYNC_SPLIT {
+        return true;
+    }
+    if access_before == ENHANCED_NO_ACCESS || access_after == ENHANCED_NO_ACCESS {
+        return false;
+    }
+    access_before == 0 || access_after == 0 || ((access_before | access_after) & ENHANCED_WRITE_ACCESS) != 0
+}
+
+/// Inspects `count` `D3D12_BARRIER_GROUP` entries from the title and returns
+/// `true` if any barrier orders a GPU write (or conservatively on null/unknown
+/// group kinds).
+///
+/// # Safety
+/// `groups`, when non-null, must point to `count` valid `EnhancedBarrierGroup`
+/// entries whose `barriers` pointers match their `kind` and `num_barriers`.
+pub(super) unsafe fn barrier_groups_need_sync(count: u32, groups: *const u8) -> bool {
+    if count == 0 {
+        return false;
+    }
+    if groups.is_null() {
+        return true;
+    }
+    // SAFETY: caller guarantees `count` groups; all three Scarlett barrier
+    // structs begin with `[SyncBefore, SyncAfter, AccessBefore, AccessAfter]`
+    // and have sizes 16 (global), 64 (texture), 40 (buffer) per `d3d12_xs.h`.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<EnhancedBarrierGroup>(), count as usize) };
+    for g in groups {
+        if g.num_barriers == 0 {
+            continue;
+        }
+        let stride = match g.kind {
+            0 => 16usize, // D3D12_BARRIER_TYPE_GLOBAL
+            1 => 64usize, // D3D12_BARRIER_TYPE_TEXTURE
+            2 => 40usize, // D3D12_BARRIER_TYPE_BUFFER
+            _ => return true,
+        };
+        if g.barriers.is_null() {
+            return true;
+        }
+        for i in 0..g.num_barriers as usize {
+            // SAFETY: within `num_barriers * stride` bytes of the title's array.
+            let hdr = unsafe { std::ptr::read_unaligned(g.barriers.add(i * stride).cast::<[u32; 4]>()) };
+            if enhanced_entry_needs_barrier(hdr[0], hdr[1], hdr[2], hdr[3]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+/// first, so only write-to-access ordering matters: pure read-to-read,
+/// `SYNC_NONE`, and `NO_ACCESS` transitions skip the global UAV barrier and
+/// keep the active indirect batch open.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2272,6 +2437,10 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
+        // SAFETY: title passes `count` D3D12_BARRIER_GROUP structs.
+        if !unsafe { barrier_groups_need_sync(count, groups) } {
+            return;
+        }
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
         // SAFETY: the same layout; no resource named.
@@ -2280,7 +2449,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2580,5 +2749,82 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn scarlett_enhanced_barriers_skip_read_only_and_keep_write_ordering() {
+        // Read-to-read (SRV -> VERTEX_BUFFER) needs no host UAV barrier.
+        assert!(!enhanced_entry_needs_barrier(0x80, 0x8, 0x80, 0x1));
+        // SYNC_NONE / NO_ACCESS / split-begin transitions need no host UAV barrier.
+        assert!(!enhanced_entry_needs_barrier(0, 0x80, 0x10, 0x80));
+        assert!(!enhanced_entry_needs_barrier(0x80, 0, 0x10, 0x80));
+        assert!(!enhanced_entry_needs_barrier(0x80, ENHANCED_SYNC_SPLIT, 0x10, 0x80));
+        assert!(!enhanced_entry_needs_barrier(0x80, 0x80, ENHANCED_NO_ACCESS, 0x80));
+        assert!(!enhanced_entry_needs_barrier(0x80, 0x80, 0x10, ENHANCED_NO_ACCESS));
+        // RAW (UAV -> SRV), WAR (SRV -> UAV), WAW (UAV -> UAV), COMMON, COPY_DEST,
+        // and split-end MUST keep the barrier.
+        assert!(enhanced_entry_needs_barrier(0x80, 0x10, 0x10, 0x80));
+        assert!(enhanced_entry_needs_barrier(0x10, 0x80, 0x80, 0x10));
+        assert!(enhanced_entry_needs_barrier(0x80, 0x80, 0x10, 0x10));
+        assert!(enhanced_entry_needs_barrier(0x1, 0x1, 0, 0x80));
+        assert!(enhanced_entry_needs_barrier(0x1, 0x1, 0x80, 0));
+        assert!(enhanced_entry_needs_barrier(0x200, 0x8, 0x400, 0x1));
+        assert!(enhanced_entry_needs_barrier(ENHANCED_SYNC_SPLIT, 0x80, 0x80, 0x80));
+
+        // Buffer barrier group (40-byte entries): read-only skipped, UAV->SRV kept.
+        let mut buf_ro = [0u32; 10];
+        buf_ro[..4].copy_from_slice(&[0x80, 0x10, 0x80, 0x80]); // SRV -> SRV
+        let g_ro = EnhancedBarrierGroup { kind: 2, num_barriers: 1, barriers: buf_ro.as_ptr().cast() };
+        assert!(!unsafe { barrier_groups_need_sync(1, (&raw const g_ro).cast()) });
+
+        let mut buf_rw = [0u32; 10];
+        buf_rw[..4].copy_from_slice(&[0x80, 0x10, 0x10, 0x80]); // UAV -> SRV
+        let g_rw = EnhancedBarrierGroup { kind: 2, num_barriers: 1, barriers: buf_rw.as_ptr().cast() };
+        assert!(unsafe { barrier_groups_need_sync(1, (&raw const g_rw).cast()) });
+
+        // Unknown group type conservatively keeps the barrier.
+        let g_unk = EnhancedBarrierGroup { kind: 9, num_barriers: 1, barriers: buf_ro.as_ptr().cast() };
+        assert!(unsafe { barrier_groups_need_sync(1, (&raw const g_unk).cast()) });
+    }
+
+    #[test]
+    fn scarlett_legacy_buffer_barriers_skip_readonly_and_split_begin() {
+        let transition = |flags: u32, before: u32, after: u32| Barrier {
+            kind: 0,
+            flags,
+            first: std::ptr::dangling(),
+            second: 0xffff_ffff | (u64::from(before) << 32),
+            last: u64::from(after),
+        };
+        // Scarlett GENERIC_READ (0x8c3) <-> INDIRECT_ARGUMENT (0x200) is pure read-to-read.
+        assert!(!buffer_barrier_needs_uav(&transition(0, 0x8c3, 0x200)));
+        assert!(!buffer_barrier_needs_uav(&transition(0, 0x200, 0x8c3)));
+        // Xbox compression hint bits in high byte do not make read-only transitions writes.
+        assert!(!buffer_barrier_needs_uav(&transition(0, 0x1000_0040, 0x0000_0080)));
+        // BEGIN_ONLY (flags=1) split barrier defers ordering to END_ONLY (flags=2).
+        assert!(!buffer_barrier_needs_uav(&transition(1, 0x8, 0x40)));
+        assert!(buffer_barrier_needs_uav(&transition(2, 0x8, 0x40)));
+        // RAW (UAV -> SRV), WAR (SRV -> UAV), COPY_DEST, and COMMON must sync.
+        assert!(buffer_barrier_needs_uav(&transition(0, 0x8, 0x40)));
+        assert!(buffer_barrier_needs_uav(&transition(0, 0x40, 0x8)));
+        assert!(buffer_barrier_needs_uav(&transition(0, 0x400, 0x800)));
+        assert!(buffer_barrier_needs_uav(&transition(0, 0, 0x40)));
+        assert!(buffer_barrier_needs_uav(&transition(0, 0x40, 0)));
+        // Aliasing skips; UAV without BEGIN_ONLY syncs; UAV BEGIN_ONLY skips.
+        assert!(!buffer_barrier_needs_uav(&Barrier { kind: 1, flags: 0, first: std::ptr::dangling(), second: 0, last: 0 }));
+        assert!(buffer_barrier_needs_uav(&Barrier { kind: 2, flags: 0, first: std::ptr::dangling(), second: 0, last: 0 }));
+        assert!(!buffer_barrier_needs_uav(&Barrier { kind: 2, flags: 1, first: std::ptr::dangling(), second: 0, last: 0 }));
+    }
+
+    #[test]
+    fn scarlett_sync_flags_skip_readonly_icache_kcache_only() {
+        assert!(!sync_flags_need_barrier(0));
+        assert!(!sync_flags_need_barrier(0x1)); // ICACHE_INVALIDATE
+        assert!(!sync_flags_need_barrier(0x83)); // ICACHE_MARGIN | KCACHE_INVALIDATE
+        assert!(sync_flags_need_barrier(0x100)); // VCACHE/GL0
+        assert!(sync_flags_need_barrier(0x200)); // GL1
+        assert!(sync_flags_need_barrier(0x4000)); // GL2_INVALIDATE
+        assert!(sync_flags_need_barrier(0x0010_0000)); // CS_PARTIAL_FLUSH
+        assert!(sync_flags_need_barrier(0x8000_0000)); // IDLE
     }
 }

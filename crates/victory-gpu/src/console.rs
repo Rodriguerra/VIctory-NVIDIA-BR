@@ -13,16 +13,14 @@ pub enum Console {
 }
 
 impl Console {
-    /// Title memory in bytes: (GPU-optimal, standard). Series X in the
-    /// advanced configuration; Series S has one range, counted as standard
-    /// (7,776 MiB, the published console-mode figure).
-    // shortcut: later system updates gave Series S titles more (amount not
-    // published here); the title sizes nothing from this figure
-    // (it goes by the device type), so update it if a title does.
+    /// Title memory in bytes: (GPU-optimal, standard).
+    /// - Series X (Advanced): 10 GiB GPU-optimal + 3.5 GiB standard.
+    /// - Series S (Advanced, March 2024+ GDKX 2026.10): 8,032 MiB GPU-optimal +
+    ///   540 MiB standard = 8,572 MiB total.
     pub const fn title_memory(self) -> (usize, usize) {
         match self {
             Console::SeriesX => (10 * GIB, 7 * GIB / 2),
-            Console::SeriesS => (0, 7_776 << 20),
+            Console::SeriesS => (8_032 << 20, 540 << 20),
         }
     }
 

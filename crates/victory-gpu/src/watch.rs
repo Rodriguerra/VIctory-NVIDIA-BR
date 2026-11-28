@@ -2675,7 +2675,10 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
+    // Fast path (RAZDA4A-XEN 77d7fd4): DirectStorage writes rarely overlap
+    // guarded host-copy blocks; skip the global GUARDS mutex when the lock-free
+    // bitmap shows no protected blocks in `[at, end)`.
+    if PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK)) {
         let mut g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if pages {

@@ -366,6 +366,9 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Precomputed bitmask of which `root_srvs` (first 64) the shader reads
+    /// with a `USER_VIEW_BIAS` offset (ported from vilocity 10b81fc / mandy cce1184).
+    pub(crate) root_srvs_biased: u64,
 }
 
 impl Stage {
@@ -374,6 +377,32 @@ impl Stage {
             .translated()
             .expect("host pipelines are made from translated shaders")
     }
+
+    /// Whether the shader adds the bytes the raw view of `root_srvs[at]` begins
+    /// early by (`victory_shader::emit::USER_VIEW_BIAS`).
+    pub(crate) fn root_srv_biased(&self, at: usize) -> bool {
+        match at {
+            0..64 => self.root_srvs_biased >> at & 1 != 0,
+            _ => self
+                .root_srvs
+                .get(at)
+                .is_some_and(|&(slot, _)| biases(&self.translated().host.user_data, slot)),
+        }
+    }
+}
+
+fn biases(user_data: &[victory_shader::emit::UserData], slot: u8) -> bool {
+    let bias = victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS);
+    user_data.iter().any(|u| u.slot == slot && u.root == bias)
+}
+
+fn biased_root_srvs(root_srvs: &[(u8, u32)], user_data: &[victory_shader::emit::UserData]) -> u64 {
+    root_srvs
+        .iter()
+        .take(64)
+        .enumerate()
+        .filter(|&(_, &(slot, _))| biases(user_data, slot))
+        .fold(0, |mask, (at, _)| mask | 1 << at)
 }
 
 pub(crate) struct HostPipeline {
@@ -482,6 +511,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                root_srvs_biased: 0,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -591,6 +621,7 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            stage.root_srvs_biased = biased_root_srvs(&stage.root_srvs, &t.user_data);
             bound.push(stage);
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
@@ -1524,5 +1555,34 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    #[test]
+    fn the_root_srvs_read_with_a_bias_are_those_a_draw_found() {
+        use victory_shader::RootType;
+        use victory_shader::emit::{USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, UserData};
+        let word = |index: u32, slot: u8, root: RootType| UserData { index, slot, root, dword: 0 };
+        let user_data = [
+            word(0, 3, RootType::Constants),
+            word(1, 5, RootType::Other(USER_VIEW_BIAS)),
+            word(2, 7, RootType::Other(USER_ROOT_ADDRESS)),
+            word(3, 7, RootType::Other(USER_ROOT_ADDRESS + 1)),
+            word(4, 9, RootType::Table),
+            word(5, 9, RootType::Other(USER_VIEW_BIAS)),
+            word(6, 2, RootType::Other(USER_VIEW_ADDRESS)),
+        ];
+        let root_srvs = [(2u8, 10u32), (5, 11), (7, 12), (9, 13), (3, 14)];
+        let mask = biased_root_srvs(&root_srvs, &user_data);
+        assert_eq!(mask, 0b01010);
+        for (at, &(slot, _)) in root_srvs.iter().enumerate() {
+            let scanned = user_data
+                .iter()
+                .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS));
+            assert_eq!(mask >> at & 1 != 0, scanned, "root SRV {at}");
+        }
+        assert_eq!(biased_root_srvs(&root_srvs, &[]), 0);
+        assert_eq!(biased_root_srvs(&[], &user_data), 0);
+        let many: Vec<(u8, u32)> = (0..70).map(|n| (5u8, n)).collect();
+        assert_eq!(biased_root_srvs(&many, &user_data), u64::MAX);
     }
 }

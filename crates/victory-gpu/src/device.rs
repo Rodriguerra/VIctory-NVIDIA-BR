@@ -346,19 +346,15 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// Scarlett `DeserializeGraphicsPipelineStateX` (slot 57 = 0x1c8) and
+/// `DeserializeComputePipelineStateX` (slot 67 = 0x218), per GDKX 2026.10
+/// `d3d12_xs.h`. Serialized Xbox GCN/RDNA2 PSOs cannot execute on PC GPUs;
+/// returning `E_NOTIMPL` with `*out = null` lets the title fall back cleanly
+/// to `CreateGraphicsPipelineState` / `CreateComputePipelineState` without
+/// startup `ReadProcessMemory` probes.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
-    desc: *const u8,
+    _desc: *const u8,
     _iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -369,31 +365,16 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
-        #[cfg(windows)]
-        let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-                bytes
-                    .as_chunks::<8>().0.iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
-            })
+    if calls == 1 {
+        let name = if SLOT == 0x218 {
+            "DeserializeComputePipelineStateX"
+        } else {
+            "DeserializeGraphicsPipelineStateX"
         };
-        #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
-        let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
-        tracing::warn!(
+        tracing::debug!(
             slot = format_args!("{:#x}", SLOT),
-            calls,
-            description = format_args!("{description:x?}"),
-            first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            name,
+            "returning E_NOTIMPL for serialized console PSO so title falls back to Create*PipelineState"
         );
     }
     E_NOTIMPL

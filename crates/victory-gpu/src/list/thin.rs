@@ -694,8 +694,19 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // Evaluate enhanced barrier groups while the title's stack/heap pointer is
+    // live: pure read-to-read, SYNC_NONE, split-begin, and NO_ACCESS groups
+    // need no host UAV barrier and can be dropped before recording.
+    // SAFETY: the title passes `count` valid `D3D12_BARRIER_GROUP` entries.
+    if count > 0 && unsafe { super::barrier_groups_need_sync(count, groups) } {
+        front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+    }
+}
+extern "system" fn sync_filtered(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    if super::sync_flags_need_barrier(flags) {
+        sync(this, flags, control, address, size);
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -1006,8 +1017,8 @@ const MINE: [(usize, *const ()); 50] = [
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
     (127, dispatch_mesh as *const ()),
-    (129, sync as *const ()),
-    (130, sync as *const ()),
+    (129, sync_filtered as *const ()),
+    (130, sync_filtered as *const ()),
     (137, list_reset_x as *const ()),
 ];
 
