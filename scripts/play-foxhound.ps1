@@ -78,7 +78,7 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
-    # Submission and copy machinery (Super-Foxhound r31: upstream 568c5e5 + PRs #1132 #1497 #1668 #1709 #1773 #1888 #1904 #1908 #1909 + Fat LTO + PGO + mimalloc tuned for 5600X + RTX 3060 12 GB + ReBAR)
+    # Submission and copy machinery (Super-Foxhound r32: upstream 568c5e5 + PRs #1132 #1497 #1588 #1668 #1709 #1773 #1888 #1904 #1908 #1909 #1912 #1939 + Fat LTO + PGO + mimalloc)
     VICTORY_THIN = '1'; VICTORY_THIN_THREADS = '6'; VICTORY_JOIN_PARTS = '48'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '0'
     # Keep buffers (1536 MB) and BAR windows (1024 MB) in fast VRAM: lowering them spilled buffers to PC RAM (snapshots=3.2ms, PC scan=6ms, GPU 145ms over PCIe)

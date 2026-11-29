@@ -3,9 +3,9 @@
 # VIctory-NVIDIA-BR
 
 **Camada de tradução e compatibilidade nativa para títulos Xbox Series no Windows (GPU NVIDIA)**
-*Fork brasileiro otimizado do [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) — edição Super-Foxhound `r31`*
+*Fork brasileiro otimizado do [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) — edição Super-Foxhound `r32`*
 
-[![Build](https://img.shields.io/badge/build-Super--Foxhound%20r31-00b894?style=for-the-badge)](SUPER-FOXHOUND.md)
+[![Build](https://img.shields.io/badge/build-Super--Foxhound%20r32-00b894?style=for-the-badge)](SUPER-FOXHOUND.md)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue?style=for-the-badge)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge)](https://github.com/Rodriguerra/VIctory-NVIDIA-BR)
 [![GPU: NVIDIA RTX](https://img.shields.io/badge/NVIDIA-RTX%2020%20%2F%2030%20%2F%2040%20%2F%2050-76B900?style=for-the-badge)](SUPER-FOXHOUND.md)
@@ -54,7 +54,7 @@ No primeiro carregamento de uma cena 3D, os shaders DXIL/PSO são compilados e s
 
 ---
 
-## ⚡ Diferenciais da Edição `r31`
+## ⚡ Diferenciais da Edição `r32`
 
 Baseado no `trustno1-coder/VIctory-NVIDIA` (`568c5e5`), reunindo otimizações de baixo nível e PRs validados para arquitetura NVIDIA:
 
@@ -62,9 +62,9 @@ Baseado no `trustno1-coder/VIctory-NVIDIA` (`568c5e5`), reunindo otimizações d
 | :--- | :--- | :--- |
 | **Build & Alocador** | **Fat LTO + `codegen-units=1` + PGO + `mimalloc`** | Redução expressiva no tempo de CPU por frame sem alterar qualidade gráfica |
 | **Hot Path Zero-Alloc** | `Deferred::clear_reusing()`, `Batch::refresh_front()` sem `Mutex`, `FastMap`, `wide_each_chunked` | Menos pressão no alocador e refreshes paralelos ~4× mais rápidos |
-| **Shaders Wave32 (NVIDIA)** | Lowering wave-wide de culling (`24556e2`), skip de SSR instável (`d148613`), provas LDS Wave32 (`#1773`), `pixel mask` em mesh shaders (`#1904`) | Maior fidelidade em GPUs de 32 lanes (folhagem, água, *light probes* e reflexos) |
-| **Composição & Cores** | Leitura sRGB como UNORM (`#1668`) + composição de 2 planos no formato real da cena (`#1709`) | Preserva fidelidade de cores e elimina *banding* 8-bit em degradês |
-| **Memória & Texturas** | `VICTORY_DUE_INDEX=1` (`#1497`), `VICTORY_ROOM_REAL` (`#1888`), `VICTORY_ALIAS_TARGETS=0`, `VICTORY_BURY_LAG=8` | Fila de texturas em `O(\|due\|)`, margem real de VRAM contra `DEVICE_REMOVED` e reciclagem rápida de descritores |
+| **Shaders Wave32 (NVIDIA)** | Lowering wave-wide de culling (`24556e2`), skip de SSR instável (`d148613`), provas LDS Wave32 (`#1773`), `pixel mask` em mesh shaders (`#1904`), subtração atômica LDS via CAS (`#1939`) | Maior fidelidade em GPUs de 32 lanes (folhagem, água, *light probes*, partículas de clima e reflexos) |
+| **Composição & Cores** | Leitura sRGB como UNORM (`#1668`), composição de 2 planos no formato real da cena (`#1709`) e `VICTORY_BAKE_SETTLE` (`#1912`) | Preserva fidelidade de cores, elimina *banding* 8-bit e ruído colorido em bakes |
+| **Memória & Texturas** | `VICTORY_DUE_INDEX=1` (`#1497`), `VICTORY_SHARED_ZEROS` (`#1588`), `VICTORY_ROOM_REAL` (`#1888`), `VICTORY_ALIAS_TARGETS=0`, `VICTORY_BURY_LAG=8` | Fila de texturas em `O(\|due\|)`, buffer único de zeros na VRAM, margem real contra `DEVICE_REMOVED` e reciclagem rápida de descritores |
 | **CPU / Faults / Present** | `OPEN_DONE` sem `VirtualQuery` (`#1908`), skip de planos lineares inalterados (`#1909`), `land()` assíncrono, `VICTORY_SUBMIT_FRAMES=2`, `VICTORY_INDIRECT_MERGE=1`, fix `Alt+Enter` FSR 3 (`#1132`) | Menos stalls no *Present*, menos re-uploads redundantes e maior aproveitamento da GPU |
 
 Para detalhes técnicos completos e lista de commits/PRs, consulte **[SUPER-FOXHOUND.md](SUPER-FOXHOUND.md)**.

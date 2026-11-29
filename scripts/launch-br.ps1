@@ -1,4 +1,4 @@
-# VIctory-NVIDIA-BR (Super-Foxhound r31) - Smart plug-and-play launcher
+# VIctory-NVIDIA-BR (Super-Foxhound r32) - Smart plug-and-play launcher
 param(
     [ValidateSet('menu', 'series-x-fsr3', 'series-x-dlss-fg', 'series-x-dlss', 'series-s-fsr3', 'pgo', 'sdks', 'set-game')]
     [string]$Mode = 'menu',
@@ -13,7 +13,7 @@ $exeBin = Join-Path $repo 'target\release\victory.exe'
 function Write-Header {
     Clear-Host
     Write-Host '======================================================================' -ForegroundColor Cyan
-    Write-Host '   VIctory-NVIDIA-BR  |  Super-Foxhound r31 (PGO + Fat LTO + mimalloc)' -ForegroundColor White
+    Write-Host '   VIctory-NVIDIA-BR  |  Super-Foxhound r32 (PGO + Fat LTO + mimalloc)' -ForegroundColor White
     Write-Host '======================================================================' -ForegroundColor Cyan
     Write-Host ''
 }
