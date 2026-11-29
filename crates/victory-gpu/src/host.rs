@@ -3081,6 +3081,41 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
     }
+
+    /// Empties this recording while retaining backing allocations across resets.
+    fn clear_reusing(&mut self) {
+        if !self.plane_uploads.is_empty() {
+            give_chunks(std::mem::take(&mut self.plane_uploads));
+        }
+        if !self.pooled.is_empty() {
+            give_uploads(std::mem::take(&mut self.pooled));
+        }
+        if !self.uploads.is_empty() {
+            ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+            self.uploads.clear();
+        }
+        if self.upload_bytes != 0 {
+            ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+            self.upload_bytes = 0;
+        }
+        self.copies.clear();
+        self.prelude_uploads.clear();
+        self.detiles.clear();
+        self.kept.clear();
+        self.bound.clear();
+        self.refreshed.clear();
+        self.gpu_written.clear();
+        self.filled.clear();
+        self.textures.clear();
+        self.writes.clear();
+        self.backs.clear();
+        self.back_wanted.clear();
+        self.texture_backs.clear();
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
+        self.placed_written.clear();
+        self.placed_cbv = None;
+    }
 }
 
 impl Drop for Deferred {
@@ -6355,9 +6390,9 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
-        let most = {
+        let (most, poke_land) = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, lists: flying, target, landed, poke, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -6378,7 +6413,11 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            *flying >= late_most()
+            let poke_land = relay() && landed.len() > bury_lag() as usize;
+            if poke_land {
+                *poke = true;
+            }
+            (*flying >= late_most(), poke_land)
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -6395,8 +6434,12 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        if poke_land {
+            LINE_MOVED.notify_one();
+        } else if !relay() {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
@@ -7640,7 +7683,7 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().clear_reusing();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
@@ -9981,28 +10024,25 @@ impl Batch {
                 if wide_plan() && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
                     #[derive(Clone, Copy)]
                     struct Lists(*const *const HostList, usize);
-                    // SAFETY: the lists outlive the `wide_each` call, which waits for every job.
+                    #[derive(Clone, Copy)]
+                    struct Fronts(*mut ListFront, usize);
+                    // SAFETY: `runs` and `fronts` outlive `wide_each`, which runs each `n` once and waits for all jobs.
                     unsafe impl Send for Lists {}
                     unsafe impl Sync for Lists {}
-                    let lists: Vec<*const HostList> = runs.iter().map(|&list| std::ptr::from_ref(list)).collect();
-                    let at = Lists(lists.as_ptr(), lists.len());
-                    let fronts: std::sync::Arc<Vec<std::sync::Mutex<Option<ListFront>>>> =
-                        std::sync::Arc::new((0..runs.len()).map(|_| std::sync::Mutex::new(None)).collect());
-                    let out = fronts.clone();
+                    unsafe impl Send for Fronts {}
+                    unsafe impl Sync for Fronts {}
+                    let at = Lists(runs.as_ptr().cast::<*const HostList>(), runs.len());
+                    let mut fronts: Vec<ListFront> = (0..runs.len()).map(|_| ListFront::default()).collect();
+                    let out = Fronts(fronts.as_mut_ptr(), fronts.len());
                     let textures = wide_textures();
                     crate::shadow::wide_each(runs.len(), move |n| {
-                        let at = at;
-                        // SAFETY: as above; a list's deferred steps are behind its lock.
+                        let (at, out) = (at, out);
+                        debug_assert!(n < at.1 && n < out.1);
+                        // SAFETY: disjoint slot `n`; list's deferred steps are behind its lock.
                         let list = unsafe { &**at.0.add(n) };
-                        debug_assert!(n < at.1);
                         let front = list_front(&list.deferred().copies, textures);
-                        *out[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
+                        unsafe { *out.0.add(n) = front };
                     });
-                    drop(lists);
-                    let mut fronts: Vec<ListFront> = fronts
-                        .iter()
-                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default())
-                        .collect();
                     for front in &mut fronts {
                         for staging in front.textures.drain(..) {
                             if self.texture_due(&staging) {
@@ -10066,8 +10106,9 @@ impl Batch {
         }
         let ahead = spans.len() > 1 && !crate::watch::is_kept();
         if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            crate::watch::ask_ahead(&ranges);
+            self.ranges.clear();
+            self.ranges.extend(spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)));
+            crate::watch::ask_ahead(&self.ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let due_len = due.len();
@@ -10185,7 +10226,10 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
+        let summed = [
+            PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]),
+            PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]),
+        ];
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);

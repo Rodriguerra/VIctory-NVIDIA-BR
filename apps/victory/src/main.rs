@@ -20,6 +20,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// The Direct3D 12 runtime this program asks Windows for: Microsoft's D3D12
 /// Agility SDK 1.614, from `D3D12\D3D12Core.dll` beside victory.exe where it
 /// is there (exported by build.rs). Windows uses it only where its own is

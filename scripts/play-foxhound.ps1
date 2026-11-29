@@ -78,10 +78,13 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
-    # Submission and copy machinery (Super-Foxhound r27 znver3 tuned for Ryzen 5 5600X 6C/12T + RTX 3060 12 GB + ReBAR)
+    # Submission and copy machinery (Super-Foxhound r28 znver3 + Fat LTO + mimalloc tuned for Ryzen 5 5600X 6C/12T + RTX 3060 12 GB + ReBAR)
     VICTORY_THIN = '1'; VICTORY_THIN_THREADS = '6'; VICTORY_JOIN_PARTS = '48'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '0'
+    # Keep buffers (1536 MB) and BAR windows (1024 MB) in fast VRAM: lowering them spilled buffers to PC RAM (snapshots=3.2ms, PC scan=6ms, GPU 145ms over PCIe)
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_CARD_BUFFERS_MB = '1536'; VICTORY_WINDOWS_BAR_MB = '1024'
+    # Eliminate submitting-thread OS wakeup latency (2-4 ms/frame), 256-list settle stalls (2 ms/frame), and redundant landing merges
+    VICTORY_WAIT_SPIN = '200'; VICTORY_LATE_WAIT_LISTS = '512'; VICTORY_LAND_SKIP = '1'
     VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     VICTORY_WIDE_THREADS = '4'; VICTORY_UNDER_THREADS = '3'; VICTORY_VIEW_THREADS = '3'; VICTORY_LAND_THREADS = '3'
@@ -98,9 +101,9 @@ $settings = @{
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '256'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
-    # Textures & VRAM (12 GB RTX 3060: RIPE_BLOCKS=0 frees 256MB for FSR3 FG + textures; WAIT_RESIDENT=textures ensures safety; SWEEP_PRESS_BY_ROOM=1 active)
+    # Textures & VRAM (12 GB RTX 3060: RIPE_BLOCKS=0 frees 256MB for FSR3 FG + textures; WAIT_RESIDENT=textures ensures safety; 384MB face headroom keeps faces/first-uploads sharp)
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-    VICTORY_TEXTURE_STAGE_MS = '16'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '92'; VICTORY_TEXTURE_MAX = '2048'
+    VICTORY_TEXTURE_STAGE_MS = '16'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '92'; VICTORY_FACE_HEADROOM_MB = '384'
     VICTORY_VRAM_RESERVE = 'max'; VICTORY_POOL_FULLEST = '1'; VICTORY_TEXTURE_DEAD = '1'; VICTORY_TEXTURE_FAVOR_REUSED = '1'
     # Upstream r26+: ambient passes built off-thread + prioritize current-frame pipelines first + overlap write-watch ask with card_steps planning (+5.6% FPS)
     VICTORY_AMBIENT_ASIDE = '1'; VICTORY_PIPELINE_NOW_FIRST = '1'; VICTORY_ASK_FIRST = '1'

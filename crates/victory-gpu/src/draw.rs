@@ -829,7 +829,7 @@ pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
-    unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    unwatched: std::collections::HashMap<u64, (u64, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     last_spans: usize,
 }
 
@@ -1546,7 +1546,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     });
     let mut found = Vec::with_capacity(spans.len());
     if every > 1 {
-        let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
+        let mut next_unwatched = std::collections::HashMap::with_capacity_and_hasher(unwatched.len(), Default::default());
         for (_, (shadow, from, to)) in spans {
             if shadow.unwatched() {
                 let id = shadow.id();
