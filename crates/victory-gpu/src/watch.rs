@@ -1155,7 +1155,7 @@ pub(crate) fn nothing_new_in(
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    if ranged == 0 && taken.iter().any(|&at| at == 0) {
+    if ranged == 0 && taken.contains(&0) {
         return false;
     }
     // The bits first, then the journal, as in `writes`.
@@ -1244,7 +1244,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    if ranged == 0 && taken.iter().any(|&at| at == 0) {
+    if ranged == 0 && taken.contains(&0) {
         return false;
     }
     let guard = journal_read();

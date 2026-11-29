@@ -2065,6 +2065,7 @@ pub(crate) fn wide_each_chunked(
 /// nothing and 9,086 of them told so on the threads (session 2026-11-28
 /// 00:45): each took its number from one counter all the threads share, and
 /// a flush of a few small ones woke as many threads as it had pieces.
+#[allow(dead_code)]
 pub(crate) fn wide_chunk() -> usize {
     static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CHUNK.get_or_init(|| {
@@ -2081,6 +2082,7 @@ pub(crate) fn wide_chunk() -> usize {
 /// under `single` go one at a time (the long pieces: each may be a thread's
 /// whole share), the others `chunk` at a time, and no more threads take part
 /// than there are such shares. With `chunk` 1 it is [`wide_each`].
+#[allow(dead_code)]
 pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     let (single, chunk) = (single.min(n), chunk.max(1));
     if chunk == 1 {
@@ -2107,6 +2109,7 @@ pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl F
 }
 
 /// How many shares [`claim`] cuts `n` numbers into.
+#[allow(dead_code)]
 fn shares(n: usize, single: usize, chunk: usize) -> usize {
     let single = single.min(n);
     single + (n - single).div_ceil(chunk.max(1))
@@ -2114,6 +2117,7 @@ fn shares(n: usize, single: usize, chunk: usize) -> usize {
 
 /// The next numbers under `n` for one thread, counted on in `next`: one while
 /// they are under `single`, then up to `chunk`. `None`: all are taken.
+#[allow(dead_code)]
 fn claim(next: &std::sync::atomic::AtomicUsize, n: usize, single: usize, chunk: usize) -> Option<(usize, usize)> {
     let mut from = next.load(Ordering::Relaxed);
     loop {
@@ -7192,7 +7196,7 @@ mod write_combined_tests {
 
     /// A mixed-protection buffer spanning GPU-readonly (27 MiB) + WC (47 MiB)
     /// + cached GPU-RW (100 MiB) clips the first 74 MiB under `skip_wc=true`
-    /// and still clips the 27 MiB GPU-readonly region under `skip_wc=false`.
+    ///   and still clips the 27 MiB GPU-readonly region under `skip_wc=false`.
     #[test]
     fn mixed_protection_buffer_clips_gpu_readonly_and_wc_subranges() {
         let base = 0x7e00_0000_0000usize;

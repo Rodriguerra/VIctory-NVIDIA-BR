@@ -1634,10 +1634,11 @@ fn build_placed_view(shape: &Shape, address: u64) -> View {
 /// `ListViews` misses and double `view_at` decoding on the ~14k CBVs/frame.
 #[inline]
 pub(crate) fn inline_constant(words: [u32; 3]) -> Option<(u64, u32)> {
-    if words[0] == VIEW_TAG && (words[2] >> KIND_SHIFT) == CONSTANT {
-        if let View::Constant(address, size) = constant_of(words[1], words[2]) {
-            return Some((address, size));
-        }
+    if words[0] == VIEW_TAG
+        && (words[2] >> KIND_SHIFT) == CONSTANT
+        && let View::Constant(address, size) = constant_of(words[1], words[2])
+    {
+        return Some((address, size));
     }
     None
 }

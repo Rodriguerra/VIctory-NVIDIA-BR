@@ -4813,6 +4813,7 @@ impl HostHeap {
 
     /// Batched [`Self::constant_at`]: reuses precomputed `gpu_base`, `host`,
     /// `staged_slot`, and `holds` across thousands of slots per worker.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn constant_at_fast(
         &self,
         host: &crate::host::Host,
