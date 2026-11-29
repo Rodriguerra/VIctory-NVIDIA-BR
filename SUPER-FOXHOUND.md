@@ -1,4 +1,4 @@
-# VIctory-NVIDIA — Super-Foxhound Fork (`r30`)
+# VIctory-NVIDIA — Super-Foxhound Fork (`r31`)
 
 Fork otimizado do [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) focado em **máximo FPS e estabilidade visual/texturas em GPUs NVIDIA** (testado em **Ryzen 5 5600X + RTX 3060 12 GB + ReBAR + 32 GB RAM**) sem perda de qualidade gráfica.
 
@@ -27,6 +27,10 @@ Licença: **GPL-3.0-or-later** (herdada do projeto upstream). **Nenhum arquivo p
   - **#1909**: pula re-upload de planos lineares R8 inalterados (`VICTORY_PLANE_SAME`) + leitura lockless-first (`VICTORY_PLANE_PIN`).
   - **#1908**: bitset `OPEN_DONE` no `watch.rs` eliminando chamadas pesadas a `VirtualQuery` no *write-fault wait*.
   - **#1904**: preserva `pixel masks` (`OMSetSampleMaskX`) ao linkar *mesh shaders* grandes.
+  - **#1888**: guarda margem real de 256 MiB de VRAM no `room()` (`VICTORY_ROOM_REAL`, protege contra `DXGI_ERROR_DEVICE_REMOVED`).
+  - **#1773**: provas de segurança LDS para Wave32 (recupera tradução exata de água e *light probes* em NVIDIA).
+  - **#1709 + #1668**: composição de 2 planos no formato real da cena (sem banding 8-bit) e leitura correta de planos sRGB como UNORM.
+  - **#1497**: indexação da fila de texturas por frame em `O(|due|)` (`VICTORY_DUE_INDEX=1`), reduzindo drasticamente contenção de mutex na RTX 3060 12 GB.
   - **#1132**: bloqueia `Alt+Enter` exclusive fullscreen no swap chain do FSR 3.
 
 ### Perfil de execução (`scripts/play-foxhound.ps1`)
