@@ -1,12 +1,12 @@
-# Build Super-Foxhound (victory.exe) with Profile-Guided Optimization (PGO) + Fat LTO + znver3.
+# Build Super-Foxhound (victory.exe) with Profile-Guided Optimization (PGO) + Fat LTO + native CPU tuning.
 # Usage:
-#   .\scripts\build-pgo.ps1 -Phase all     # Full guided flow (build instrumented -> play 2 min -> merge -> build final)
+#   .\scripts\build-pgo.ps1 -Phase all -Exe "C:\path\to\game_scarlett_master.exe"
 #   .\scripts\build-pgo.ps1 -Phase gen     # Step 1 only: build instrumented victory.exe
 #   .\scripts\build-pgo.ps1 -Phase use     # Step 2 only: merge .profraw from last run and build final PGO victory.exe
 param(
     [ValidateSet('all', 'gen', 'use')][string]$Phase = 'all',
-    [string]$Exe = 'C:\Program Files (x86)\gta6\game_scarlett_master.exe',
-    [string]$Cpu = 'znver3'
+    [string]$Exe = $env:VICTORY_EXE,
+    [string]$Cpu = 'native'
 )
 # Do NOT use 'Stop' globally in Windows PowerShell 5.1: native stderr (cargo/tracing via 2>&1)
 # turns into a terminating NativeCommandError. We check $LASTEXITCODE explicitly instead.
@@ -44,9 +44,12 @@ if ($Phase -in 'all', 'gen') {
         Pop-Location
     }
     if ($Phase -eq 'all') {
+        if (-not $Exe -or -not (Test-Path -LiteralPath $Exe)) {
+            throw "Provide -Exe 'C:\path\to\game_scarlett_master.exe' (or set `$env:VICTORY_EXE) when using -Phase all."
+        }
         Write-Host ''
-        Write-Host '[PGO 2/3] Launching GTA 6 for profiling.'
-        Write-Host '          Drive around the city for 1-2 minutes, then CLOSE the game window normally.'
+        Write-Host '[PGO 2/3] Launching title for profiling.'
+        Write-Host '          Play for 1-2 minutes, then CLOSE the game window normally.'
         Write-Host ''
         & (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $Exe -Build release -SeriesS -Dlss quality -NoFrameGenReady -Fps 60 -IgnoreMenu
     }

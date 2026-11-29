@@ -84,8 +84,8 @@ $settings = @{
     # Keep buffers (1536 MB) and BAR windows (1024 MB) in fast VRAM: lowering them spilled buffers to PC RAM (snapshots=3.2ms, PC scan=6ms, GPU 145ms over PCIe)
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_CARD_BUFFERS_MB = '1536'; VICTORY_WINDOWS_BAR_MB = '1024'
     # Eliminate submitting-thread OS wakeup latency (2-4 ms/frame) and redundant landing merges; keep 256 lists & BURY_LAG=8 so 262k dynamic slots never exhaust even at ~10k draws/frame with trees
-    VICTORY_WAIT_SPIN = '200'; VICTORY_LATE_WAIT_LISTS = '256'; VICTORY_BURY_LAG = '8'; VICTORY_LAND_SKIP = '1'
-    VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
+    VICTORY_WAIT_SPIN = '200'; VICTORY_LATE_WAIT_LISTS = '256'; VICTORY_BURY_LAG = '8'; VICTORY_LAND_SKIP = '1'; VICTORY_SUBMIT_FRAMES = '2'
+    VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_INDIRECT_MERGE = '1'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     VICTORY_WIDE_THREADS = '4'; VICTORY_UNDER_THREADS = '3'; VICTORY_VIEW_THREADS = '3'; VICTORY_LAND_THREADS = '3'
     # Wait for residency on texture blocks/textures only (Belobug #346): eliminates 35k plain-buffer MakeResident stalls (up to 577ms) while keeping 100% texture fault safety

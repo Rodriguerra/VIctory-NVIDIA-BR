@@ -1,4 +1,6 @@
-# VIctory on NVIDIA
+# VIctory on NVIDIA — Super-Foxhound Fork
+
+> **Super-Foxhound (`r30`)**: fork otimizado do [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) com **PGO + Fat LTO + `mimalloc`**, otimizações zero-alloc no hot path, `land()` assíncrono, PRs `#1132`/`#1904`/`#1908`/`#1909` integrados e perfil tunado para GPUs NVIDIA (`scripts/play-foxhound.ps1` e `scripts/build-pgo.ps1`). Veja todos os detalhes e instruções de build em **[SUPER-FOXHOUND.md](SUPER-FOXHOUND.md)**.
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
