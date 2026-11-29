@@ -78,12 +78,12 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
-    # Submission and copy machinery (Super-Foxhound r28 znver3 + Fat LTO + mimalloc tuned for Ryzen 5 5600X 6C/12T + RTX 3060 12 GB + ReBAR)
+    # Submission and copy machinery (Super-Foxhound r29: upstream batchW 0338ec6 + trees wave-wide + Fat LTO + PGO + mimalloc tuned for 5600X + RTX 3060 12 GB + ReBAR)
     VICTORY_THIN = '1'; VICTORY_THIN_THREADS = '6'; VICTORY_JOIN_PARTS = '48'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '0'
     # Keep buffers (1536 MB) and BAR windows (1024 MB) in fast VRAM: lowering them spilled buffers to PC RAM (snapshots=3.2ms, PC scan=6ms, GPU 145ms over PCIe)
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_CARD_BUFFERS_MB = '1536'; VICTORY_WINDOWS_BAR_MB = '1024'
-    # Eliminate submitting-thread OS wakeup latency (2-4 ms/frame) and redundant landing merges; keep 256 lists & BURY_LAG=24 so 262k dynamic slots never exhaust (prevents dropped trees/draws!)
+    # Eliminate submitting-thread OS wakeup latency (2-4 ms/frame) and redundant landing merges; keep 256 lists & BURY_LAG=24 so 262k dynamic slots never exhaust
     VICTORY_WAIT_SPIN = '200'; VICTORY_LATE_WAIT_LISTS = '256'; VICTORY_BURY_LAG = '24'; VICTORY_LAND_SKIP = '1'
     VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
@@ -112,8 +112,8 @@ $settings = @{
     # Descriptor heaps' records
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
     VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
-    # Light without the title's ray tracing: an estimate of indirect light and of reflections
-    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+    # Light without the title's ray tracing: reflection estimate off by default (0338ec6: fixes green/purple cars + saves GPU ms; F1 toggles it)
+    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '0'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     # Left out: the face-relocation compute and the heat-haze pass
