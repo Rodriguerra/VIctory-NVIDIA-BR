@@ -1,6 +1,8 @@
-# VIctory-NVIDIA — Super-Foxhound Fork (`r31`)
+# VIctory-NVIDIA-BR — Super-Foxhound (`r31`)
 
-Fork otimizado do [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) focado em **máximo FPS e estabilidade visual/texturas em GPUs NVIDIA** (testado em **Ryzen 5 5600X + RTX 3060 12 GB + ReBAR + 32 GB RAM**) sem perda de qualidade gráfica.
+Fork brasileiro otimizado do [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) focado em **máximo FPS e estabilidade visual/texturas em GPUs NVIDIA** (testado em **Ryzen 5 5600X + RTX 3060 12 GB + ReBAR + 32 GB RAM**) sem perda de qualidade gráfica.
+
+Para guia rápido de instalação e uso com o launcher interativo (`JOGAR-BR.cmd`), veja o **[README.md](README.md)**.
 
 Licença: **GPL-3.0-or-later** (herdada do projeto upstream). **Nenhum arquivo proprietário de jogo, firmware, chave ou SDK (NVIDIA Streamline / AMD FidelityFX) faz parte deste repositório.**
 
@@ -57,8 +59,8 @@ cargo build --release --locked -p victory
 
 ### 3. Compilar com PGO + Fat LTO (máximo FPS)
 ```powershell
-# Fluxo completo: compila instrumentado -> abre para 1-2 min de gameplay -> faz merge -> compila binário final
-.\scripts\build-pgo.ps1 -Phase all -Exe "C:\caminho\para\game_scarlett_master.exe"
+# Fluxo completo: compila instrumentado -> executa 1-2 min para perfilamento -> faz merge -> compila binário final
+.\scripts\build-pgo.ps1 -Phase all -Exe "C:\caminho\para\titulo.exe"
 
 # Ou para recompilar reutilizando target\pgo-data\merged.profdata já coletado:
 .\scripts\build-pgo.ps1 -Phase use
@@ -67,10 +69,10 @@ cargo build --release --locked -p victory
 ### 4. Jogar
 ```powershell
 # Series X (1080p -> 1440p) + DLSS Quality + FSR 3 Frame Gen 2x
-.\scripts\play-foxhound.ps1 -Exe "C:\caminho\para\game_scarlett_master.exe" -Build release -Res 1080to1440 -Dlss quality -FrameGen -FgType fsr -FrameGenX 2 -Fps 60
+.\scripts\play-foxhound.ps1 -Exe "C:\caminho\para\titulo.exe" -Build release -Res 1080to1440 -Dlss quality -FrameGen -FgType fsr -FrameGenX 2 -Fps 60
 
 # Series X + DLSS Quality puro (sem Frame Gen)
-.\scripts\play-foxhound.ps1 -Exe "C:\caminho\para\game_scarlett_master.exe" -Build release -Res 1080to1440 -Dlss quality -NoFrameGenReady -IgnoreMenu -Fps 60
+.\scripts\play-foxhound.ps1 -Exe "C:\caminho\para\titulo.exe" -Build release -Res 1080to1440 -Dlss quality -NoFrameGenReady -IgnoreMenu -Fps 60
 ```
 
 Atalhos em jogo: **`F1`** (menu), **`F2`** (*WHAT LIMITS FPS*), **`F3`** (telemetria), **`F7`/`F8`** (limpar cópias de textura em RAM).
