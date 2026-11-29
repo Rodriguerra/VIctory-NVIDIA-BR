@@ -4134,6 +4134,7 @@ pub(crate) fn settle_for_present() {
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+    land();
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -6390,7 +6391,7 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
-        let (most, poke_land) = {
+        let (most, poke_land, inline_land) = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, landed, poke, .. } = &mut *line;
             join_ranges(
@@ -6413,11 +6414,13 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            let poke_land = relay() && landed.len() > bury_lag() as usize;
+            let excess = landed.len().saturating_sub(bury_lag() as usize);
+            let inline_land = !relay() || excess > 16;
+            let poke_land = !inline_land && excess > 0;
             if poke_land {
                 *poke = true;
             }
-            (*flying >= late_most(), poke_land)
+            (*flying >= late_most(), poke_land, inline_land)
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -6436,7 +6439,7 @@ impl Host {
         drop(submitted);
         if poke_land {
             LINE_MOVED.notify_one();
-        } else if !relay() {
+        } else if inline_land {
             let _landing = crate::timeline::span("landed lists reset and given back");
             land();
         }
