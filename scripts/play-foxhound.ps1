@@ -83,8 +83,8 @@ $settings = @{
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '0'
     # Keep buffers (1536 MB) and BAR windows (1024 MB) in fast VRAM: lowering them spilled buffers to PC RAM (snapshots=3.2ms, PC scan=6ms, GPU 145ms over PCIe)
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_CARD_BUFFERS_MB = '1536'; VICTORY_WINDOWS_BAR_MB = '1024'
-    # Eliminate submitting-thread OS wakeup latency (2-4 ms/frame) and redundant landing merges; keep 256 lists & BURY_LAG=24 so 262k dynamic slots never exhaust
-    VICTORY_WAIT_SPIN = '200'; VICTORY_LATE_WAIT_LISTS = '256'; VICTORY_BURY_LAG = '24'; VICTORY_LAND_SKIP = '1'
+    # Eliminate submitting-thread OS wakeup latency (2-4 ms/frame) and redundant landing merges; keep 256 lists & BURY_LAG=8 so 262k dynamic slots never exhaust even at ~10k draws/frame with trees
+    VICTORY_WAIT_SPIN = '200'; VICTORY_LATE_WAIT_LISTS = '256'; VICTORY_BURY_LAG = '8'; VICTORY_LAND_SKIP = '1'
     VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     VICTORY_WIDE_THREADS = '4'; VICTORY_UNDER_THREADS = '3'; VICTORY_VIEW_THREADS = '3'; VICTORY_LAND_THREADS = '3'
@@ -97,6 +97,10 @@ $settings = @{
     VICTORY_WATER_LIGHT = '0'
     # Exact DXIL shader optimizer passes (all 511 = usual 447 + WIDE 64) + NVIDIA native FMNMX/FMUL float lowering (MAX_MIN|LEGACY|MED3)
     VICTORY_SHADER_OPT = '511'; VICTORY_HOST_FLOAT = '7'
+    # Upstream hotfix d148613: skip wave-wide fallback on the 13 SSR/TemporalResolve reflection shaders that wrote garbage/glitter across surfaces while keeping trees wave-wide active
+    VICTORY_WAVE_WIDE_FALLBACK_SKIP = '068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,34992f2b65a789a5,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,7168dd781ca7efb9,71883e40620a567a,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631'
+    # Disable transient physical-page RT aliasing (6ba7fa8): had 397 overflow_tiles/8 fallbacks and can corrupt/flicker RTs on 12 GB RTX 3060 where saving 295 MB is unnecessary
+    VICTORY_ALIAS_TARGETS = '0'
     # Shader writes into >=256 KB write-combined copies (and mixed-buffer GPU-RO/WC sub-ranges) stay on the card
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '256'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
